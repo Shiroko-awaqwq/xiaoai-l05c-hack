@@ -30,7 +30,8 @@
 | 永久释放任务槽，解决 telnet 下内置程序无法运行 | ✅ | 注释 rcS 的 `mico_statpoint &` 自启永久省 3 槽；运行时脚本仍可按需回收槽位兜底 |
 | 纯 WiFi 实时抓取三通道麦克风 PCM | ✅ | `wifi_recorder` + `uorb_wifi_recorder` → TCP → PC，16 kHz / s16le / 3ch |
 | 本地语音助手闭环（VAD / 离线 ASR / TTS / 音箱播放） | ✅ | `scripts/l05c_voice_assistant.py`：Vosk 中文离线模型 + 唤醒词 + SAPI TTS + `aivsproxy lplayer` / `MSTC_WAVPlay` 回放 |
-| 本地大语言模型 | 🚧 | 不内置模型；助手支持 `--llm-url` 接入任意 OpenAI 兼容本地服务（Ollama / LM Studio / llama.cpp） |
+| 混合助手：保留小米云日常问答 + “请”/AI 模式走 DeepSeek | ✅ | `scripts/l05c_hybrid_assistant.py`：本地流式 ASR 前缀触发、单会话 `volume 0` + `soundBoxCtl 24 &` 本地打断、云端失败兜底、HA 播放文本 TTS、MiGPT 风格人格 |
+| 本地大语言模型 | 🚧 | 不内置模型；助手支持 `--llm-url` 接入任意 OpenAI 兼容本地服务（Ollama / LM Studio / llama.cpp）；混合助手默认接入 DeepSeek 兼容接口 |
 
 > 备注：补丁 2 关闭了 `mico_ota` 的 rcS 自启动，但 `mico_aivs` 在语音确认升级提示（`upgrade_now.opus`）后还有一条手动升级调用路径。补丁 4 把两条路径共同调用的 `upgrade_proxy_send_check_start`（VA `0x2C16B1A8`）入口改为直接返回 0，已将该残余路径一并封堵。详见 [docs/patches.md](docs/patches.md#4-持久释放任务槽并封堵手动-ota-残余路径)。
 
@@ -44,6 +45,8 @@ xiaoai-l05c-hack/
 ├── LICENSE
 ├── requirements.txt
 ├── requirements-voice.txt              # 语音助手额外依赖（vosk）
+├── config/
+│   └── hybrid_config.example.json      # 混合助手配置示例（不含凭据）
 ├── docs/
 │   ├── hardware-and-uart.md           # 硬件、拆机焊接、串口与开机行为
 │   ├── flash-protocol.md              # BES UART 协议、地址映射、读写/启动坑
@@ -51,6 +54,7 @@ xiaoai-l05c-hack/
 │   ├── no-serial-telnet-and-task-slots.md  # 无串口控制与 128 任务槽根因分析
 │   ├── audio-capture.md               # 内置录音程序、PCM 格式與抓取流程
 │   ├── local-voice-assistant.md       # 本地语音助手：VAD/Vosk ASR/TTS/回放与调试
+│   ├── hybrid-assistant.md            # 混合助手：小米云日常 + 请/AI模式 DeepSeek + 本地打断
 │   ├── troubleshooting.md             # 常见故障排查与救砖
 │   └── references.md                  # 上游项目与致谢
 └── scripts/
@@ -66,7 +70,8 @@ xiaoai-l05c-hack/
     ├── l05c_telnet.py                 # telnet NSH 客户端 + 任务槽回收
     ├── l05c_capture.py                # 一键抓取三通道 PCM 并导出 WAV
     ├── l05c_stream_listener.py        # 独立 TCP 监听器（调试用）
-    └── l05c_voice_assistant.py        # 本地语音助手：VAD + Vosk ASR + SAPI TTS + 回放
+    ├── l05c_voice_assistant.py        # 本地语音助手：VAD + Vosk ASR + SAPI TTS + 回放
+    └── l05c_hybrid_assistant.py       # 混合助手：保留小米云 + 请/AI模式 DeepSeek + 本地打断
 ```
 
 > `tools/bestool-py/` 和 `models/` 不随本仓库分发。`programmer2001.bin` 请从上游 bestool-py 获取；Vosk 模型请按 [docs/local-voice-assistant.md](docs/local-voice-assistant.md) 自行下载解压到 `models/`。

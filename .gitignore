@@ -25,3 +25,8 @@ venv/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local secrets and runtime state (hybrid assistant)
+config/hybrid_config.json
+data/
+logs/

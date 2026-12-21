@@ -1,8 +1,8 @@
 # 脚本说明
 
-所有脚本默认在仓库根目录运行，产物放在 `backup/`（已 gitignore）或 `--out` 指定的位置。依赖：Python 3.9+、`pyserial`（见根目录 `requirements.txt`）；本地语音助手还需要 `vosk`（见 `requirements-voice.txt`）。
+所有脚本默认在仓库根目录运行，产物放在 `backup/`（已 gitignore）或 `--out` 指定的位置。依赖：Python 3.9+、`pyserial`（见根目录 `requirements.txt`）；本地语音助手和混合助手还需要 `vosk`（见 `requirements-voice.txt`）。
 
-> 若使用 `uv` 临时环境：`uv run --no-project --with pyserial python scripts/xxx.py ...`；语音助手：`uv run --no-project --with vosk python scripts/l05c_voice_assistant.py ...`
+> 若使用 `uv` 临时环境：`uv run --no-project --with pyserial python scripts/xxx.py ...`；语音助手 / 混合助手：`uv run --no-project --with vosk python scripts/l05c_voice_assistant.py ...`（或 `l05c_hybrid_assistant.py`）。
 
 ## 串口 Flash 工具
 
@@ -171,6 +171,21 @@ uv run --no-project --with vosk python scripts/l05c_voice_assistant.py \
 
 详细说明见 [../docs/local-voice-assistant.md](../docs/local-voice-assistant.md)。
 
+### `l05c_hybrid_assistant.py` — 混合助手（小米云日常 + 请/AI 模式 DeepSeek）
+
+```bash
+cp config/hybrid_config.example.json config/hybrid_config.json   # 填入 DeepSeek Key、HA Token/实体
+uv run --no-project --with vosk python scripts/l05c_hybrid_assistant.py \
+  --config config/hybrid_config.json
+```
+
+- 日常“小爱同学，现在几点”完全不拦截，继续走原厂小米云；只有唤醒后以“请”开头、说“进入AI模式/退出AI模式”，以及云端返回“不会回答/网络问题”等失败话术时才调用 DeepSeek。
+- 打断只用**单个 telnet 会话**：`aivsproxy volume 0` + `aivsproxy soundBoxCtl 24 &`（尾部 `&` 让 NSH 约 60 ms 返回，后台“退出小爱”查询约 8 秒，不阻塞采集）。回复通过 Home Assistant 的 `notify.send_message` 调小米音箱“播放文本”TTS。
+- 启动时只回收 `mico_memory_monitor` / `mico_ir_agent` 两个小任务组各 2 槽，并每 30 秒复查一次；**切勿 kill `mico_aivs` 组内线程或 `mible*` 等共享服务**，否则可能导致语音服务退出或任务槽耗尽。
+- 人格仿 MiGPT `bot/master/room/systemTemplate`，基于 Miyu legacy 设定改写；对话历史写 `data/hybrid_state.json`（gitignore）；默认 VAD 阈值 120（空闲底噪实测较低，旧默认 45 易误触发）。
+- 调试：`--test-llm "你好"`、`--show-system`、`--fresh-state`、`--volume 0 --no-speak` 静音测试、`--run-seconds N`。
+- 详细架构、配置字段、Windows 常驻自启与排错见 [../docs/hybrid-assistant.md](../docs/hybrid-assistant.md)。
+
 ## 典型顺序
 
 1. `xiaoai_dump.py` 备份；
@@ -178,4 +193,5 @@ uv run --no-project --with vosk python scripts/l05c_voice_assistant.py \
 3. 拔掉串口，重启音箱等 30–40 秒；
 4. `l05c_telnet.py <ip> --reclaim-slots "getprop model"` 验证网络 Shell；
 5. `l05c_capture.py --transport telnet --speaker-ip <ip> --seconds 10` 抓取；
-6. 下载 Vosk 模型后，`l05c_voice_assistant.py --speaker-ip <ip> --wake 本地助手 --volume 5` 体验本地语音闭环。
+6. 下载 Vosk 模型后，`l05c_voice_assistant.py --speaker-ip <ip> --wake 本地助手 --volume 5` 体验本地语音闭环；
+7. 复制 `config/hybrid_config.example.json` 并填好凭据后，运行 `l05c_hybrid_assistant.py --config config/hybrid_config.json`，体验保留小米云的混合问答。
