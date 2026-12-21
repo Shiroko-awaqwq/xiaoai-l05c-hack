@@ -1,10 +1,10 @@
 # 小爱音箱 Play 增强版 L05C 研究工具集（BES2300 / NuttX 1.68.2）
 
-> 在 **小爱音箱 Play 增强版 L05C** 上：持久化免登录 root Shell、持久关闭自动更新（含手动升级路径封堵）、永久释放任务槽、通过 WiFi telnet 无串口控制，并利用固件自带的 `wifi_recorder` + `uorb_wifi_recorder` 把三通道麦克风 PCM 实时流式传输到局域网 PC。
+> 在 **小爱音箱 Play 增强版 L05C** 上：持久化免登录 root Shell、持久关闭自动更新（含手动升级路径封堵）、永久释放任务槽、通过 WiFi telnet 无串口控制，利用固件自带的 `wifi_recorder` + `uorb_wifi_recorder` 把三通道麦克风 PCM 实时流式传输到局域网 PC，并在 PC 侧实现离线 VAD / 中文 ASR / 本地 TTS 与回音箱播放的本地语音助手闭环。
 >
 > 所有研究均在**自己拥有的设备**上完成，目标是探索本地语音接管 / 本地 AI 语音交互的可行性，摆脱对云端语音链路的依赖。这里公开的是**工具、偏移地址、协议分析与踩坑经验**，不包含任何小米固件、完整 flash 转储或第三方受版权保护的二进制。
 
-**English TL;DR** — Research toolkit for the Xiaomi Xiaoai Speaker Play Enhanced (L05C, BES2300/best2001, NuttX 1.68.2, 16 MiB SPI flash). It documents and scripts: UART flash dump/patch, a persistent login bypass, disabling the `mico_ota` autostart and neutering `upgrade_proxy_send_check_start` (covering the manual voice-confirmed upgrade path too), auto-starting the stock `telnetd` for cable-free root shell over LAN, commenting out `mico_statpoint` to free 3 of the 128 task slots permanently (plus scripts to reclaim slots at runtime if needed), and streaming live 3-channel 16 kHz PCM from the stock `wifi_recorder` / `uorb_wifi_recorder` apps to a PC. Firmware and third-party payload blobs are **not** redistributed.
+**English TL;DR** — Research toolkit for the Xiaomi Xiaoai Speaker Play Enhanced (L05C, BES2300/best2001, NuttX 1.68.2, 16 MiB SPI flash). It documents and scripts: UART flash dump/patch, a persistent login bypass, disabling the `mico_ota` autostart and neutering `upgrade_proxy_send_check_start` (covering the manual voice-confirmed upgrade path too), auto-starting the stock `telnetd` for cable-free root shell over LAN, commenting out `mico_statpoint` to free 3 of the 128 task slots permanently (plus scripts to reclaim slots at runtime if needed), streaming live 3-channel 16 kHz PCM from the stock `wifi_recorder` / `uorb_wifi_recorder` apps to a PC, and a PC-side offline local voice assistant loop (energy VAD + Vosk Chinese ASR + wake word + local TTS + LAN upload/playback through the stock `aivsproxy lplayer` media path or `MSTC_WAVPlay`). Firmware, speech models and third-party payload blobs are **not** redistributed.
 
 ---
 
@@ -29,7 +29,8 @@
 | 开机自动启动 `telnetd`，无串口 root Shell | ✅ | 用同样长度 15 字节替换 rcS 中 `mico_ota` 行 |
 | 永久释放任务槽，解决 telnet 下内置程序无法运行 | ✅ | 注释 rcS 的 `mico_statpoint &` 自启永久省 3 槽；运行时脚本仍可按需回收槽位兜底 |
 | 纯 WiFi 实时抓取三通道麦克风 PCM | ✅ | `wifi_recorder` + `uorb_wifi_recorder` → TCP → PC，16 kHz / s16le / 3ch |
-| 本地唤醒词 / ASR / LLM / TTS 播放闭环 | 🚧 | 尚未完成，仓库记录了已探明的音频入口与后续研究方向 |
+| 本地语音助手闭环（VAD / 离线 ASR / TTS / 音箱播放） | ✅ | `scripts/l05c_voice_assistant.py`：Vosk 中文离线模型 + 唤醒词 + SAPI TTS + `aivsproxy lplayer` / `MSTC_WAVPlay` 回放 |
+| 本地大语言模型 | 🚧 | 不内置模型；助手支持 `--llm-url` 接入任意 OpenAI 兼容本地服务（Ollama / LM Studio / llama.cpp） |
 
 > 备注：补丁 2 关闭了 `mico_ota` 的 rcS 自启动，但 `mico_aivs` 在语音确认升级提示（`upgrade_now.opus`）后还有一条手动升级调用路径。补丁 4 把两条路径共同调用的 `upgrade_proxy_send_check_start`（VA `0x2C16B1A8`）入口改为直接返回 0，已将该残余路径一并封堵。详见 [docs/patches.md](docs/patches.md#4-持久释放任务槽并封堵手动-ota-残余路径)。
 
@@ -42,12 +43,14 @@ xiaoai-l05c-hack/
 ├── README.md
 ├── LICENSE
 ├── requirements.txt
+├── requirements-voice.txt              # 语音助手额外依赖（vosk）
 ├── docs/
 │   ├── hardware-and-uart.md           # 硬件、拆机焊接、串口与开机行为
 │   ├── flash-protocol.md              # BES UART 协议、地址映射、读写/启动坑
 │   ├── patches.md                     # 登录绕过 / 禁 OTA / telnetd / 任务槽与 OTA 彻底封堵四个持久补丁
 │   ├── no-serial-telnet-and-task-slots.md  # 无串口控制与 128 任务槽根因分析
 │   ├── audio-capture.md               # 内置录音程序、PCM 格式與抓取流程
+│   ├── local-voice-assistant.md       # 本地语音助手：VAD/Vosk ASR/TTS/回放与调试
 │   ├── troubleshooting.md             # 常见故障排查与救砖
 │   └── references.md                  # 上游项目与致谢
 └── scripts/
@@ -62,10 +65,11 @@ xiaoai-l05c-hack/
     ├── xiaoai_try.py                  # 串口执行命令并支持定时按键（Ctrl-C 等）
     ├── l05c_telnet.py                 # telnet NSH 客户端 + 任务槽回收
     ├── l05c_capture.py                # 一键抓取三通道 PCM 并导出 WAV
-    └── l05c_stream_listener.py        # 独立 TCP 监听器（调试用）
+    ├── l05c_stream_listener.py        # 独立 TCP 监听器（调试用）
+    └── l05c_voice_assistant.py        # 本地语音助手：VAD + Vosk ASR + SAPI TTS + 回放
 ```
 
-> `tools/bestool-py/` 不随本仓库分发。请按下方步骤自行克隆上游仓库以获取 `programmer2001.bin`（该 payload 版权归 BES，见上游说明）。
+> `tools/bestool-py/` 和 `models/` 不随本仓库分发。`programmer2001.bin` 请从上游 bestool-py 获取；Vosk 模型请按 [docs/local-voice-assistant.md](docs/local-voice-assistant.md) 自行下载解压到 `models/`。
 
 ---
 
@@ -168,6 +172,24 @@ python scripts/l05c_capture.py --transport serial --port-serial COM5 --speaker-i
 
 格式、抓取流程与坑详见 [docs/audio-capture.md](docs/audio-capture.md)。
 
+### 5. 本地语音助手（离线 VAD / ASR / TTS / 回音箱播放）
+
+在实时抓流的基础上，`scripts/l05c_voice_assistant.py` 实现了纯局域网的本地语音交互闭环：连续采集 → 能量 VAD 断句 → Vosk 离线中文 ASR → 唤醒词与本地命令路由（或可选本地 LLM）→ Windows SAPI 本地 TTS → HTTP 上传到音箱 → 通过 `aivsproxy lplayer`（默认）或 `MSTC_WAVPlay` 回放。
+
+```bash
+# 下载离线中文模型（仅首次，约 42 MB）
+mkdir -p models
+curl -L -o models/vosk-model-small-cn-0.22.zip \
+  https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip
+python -c "import zipfile; zipfile.ZipFile('models/vosk-model-small-cn-0.22.zip').extractall('models')"
+
+# 运行助手（建议用非默认唤醒词避免触发小爱云端；夜间可 --volume 5 小音量）
+uv run --no-project --with vosk python scripts/l05c_voice_assistant.py \
+  --speaker-ip <音箱IP> --wake 本地助手 --volume 5
+```
+
+支持时间/日期/音量/复述/自我介绍等离线命令，也支持 `--llm-url` 接入本机 OpenAI 兼容大模型服务。完整说明、播放链路逆向细节与调试参数见 [docs/local-voice-assistant.md](docs/local-voice-assistant.md)。
+
 ---
 
 ## 核心发现与踩坑速览
@@ -184,6 +206,8 @@ python scripts/l05c_capture.py --transport serial --port-serial COM5 --speaker-i
 10. **音频格式**：16 kHz、16-bit signed little-endian、3 通道交织；ch0 是几乎恒为 0 的参考通道，ch1/ch2 为双麦（相关系数约 0.906）；速率稳定 96,000 字节/秒；空闲时也持续出流。
 11. **不要用 `nxrecorder` 操作 `/dev/audio/pcm0c`**：实测 `nxrecorder` → `device /dev/audio/pcm0c` → `recordraw /data/rec_test.pcm 2 16 16000 4` 触发 `arm_hardfault: Hard Fault escalation`，随后设备自动重启。`mediatool ccreate` 也返回 EINVAL(-22)。请使用内置 `wifi_recorder` + `uorb_wifi_recorder` 路线。
 12. **Windows 控制台小坑**：启动日志含非 UTF-8 字节，直接打印可能因 GBK 编码报错；设置 `PYTHONIOENCODING=utf-8`。使用 `uv` 临时环境时 pyserial 要显式 `--with pyserial`。
+13. **本地回放路径 `aivsproxy lplayer`**：`aivsproxy volume 0~100` 可调系统媒体音量；`aivsproxy lplayer 1` 触发 `mico_aivs` 的 `LocalPlayer` 播放固定文件 `/data/local_wav.wav`，`aivsproxy lplayer 0` 停止（命令号 `0xA`/`0xB` 由 `0x2C2532FE` 的 `tbb` 跳转表分发）。配合 HTTP + 内置 `curl` 可实现纯网络上传并播放 WAV。
+14. **备用回放 `MSTC_WAVPlay <file>`**：工厂测试内置 app，内部调用 NxPlayer 的 `playraw <file> 1 16 48000`，要求 48 kHz 单声道 s16le 裸 PCM；实测会按音频时长阻塞并成功播放。`nxplayer` 的 `device /dev/audio/pcm0p` 路径可用，但不要用 `nxrecorder` 直接碰 `pcm0c`。
 
 ---
 
@@ -193,7 +217,8 @@ python scripts/l05c_capture.py --transport serial --port-serial COM5 --speaker-i
 - [docs/flash-protocol.md](docs/flash-protocol.md)：BES UART 协议细节、地址映射、读取/擦除/写入/校验、启动与救砖。
 - [docs/patches.md](docs/patches.md)：四个持久补丁（登录绕过、禁 `mico_ota`、telnetd、永久释放任务槽并封堵 OTA 手动路径）的逆向依据、原始字节、rcS 全文、参考哈希与 OTA 机制。
 - [docs/no-serial-telnet-and-task-slots.md](docs/no-serial-telnet-and-task-slots.md)：无串口控制、128 任务槽的完整排查过程（含用 `mb` 读运行中 RAM 反汇编的方法）。
-- [docs/audio-capture.md](docs/audio-capture.md)：uORB 音频链路、内置 app 行为、PCM 参数、脚本用法、后续本地语音接管方向。
+- [docs/audio-capture.md](docs/audio-capture.md)：uORB 音频链路、内置 app 行为、PCM 参数、脚本用法。
+- [docs/local-voice-assistant.md](docs/local-voice-assistant.md)：本地语音助手（VAD / Vosk 离线 ASR / SAPI TTS / 上传与回放）、唤醒词、LLM 接入与调试。
 - [docs/troubleshooting.md](docs/troubleshooting.md)：常见报错与处理办法、救砖流程。
 - [docs/references.md](docs/references.md)：上游项目、协议来源与致谢。
 - [scripts/README.md](scripts/README.md)：每个脚本的参数与示例。
@@ -218,7 +243,8 @@ python scripts/l05c_capture.py --transport serial --port-serial COM5 --speaker-i
 欢迎提交 Issue / PR 补充：
 
 - 其他固件版本 / 批次下这些偏移的差异与适配；
-- 本地唤醒词、VAD、ASR、LLM、TTS 播放接入 L05C 的实现；
+- 更准的本地 ASR / 唤醒词方案，以及本地 LLM（Ollama / llama.cpp）与更自然的对话编排；
+- 在局域网侧屏蔽小爱云端语音抢占（同时保留本地麦克风流）的安全方法；
 - 更安全的远程控制方式（例如在 telnetd 前加认证、或用自定义内置进程替代无鉴权 telnetd）；
 - 更优雅的任务槽管理（例如定制 rcS 精简常驻服务、或开发能在 128 槽限制下工作的轻量代理）。
 

@@ -34,6 +34,10 @@
 | --- | --- | --- |
 | 连接 23 端口被拒绝 / 超时 | 还没启动完成、IP 变了、telnetd 补丁没生效 | 重启后等约 12 秒再试；在路由/串口确认设备 IP；检查 rcS 中是否为 `    telnetd & `；等 30–40 秒服务稳定 |
 | telnet 能连，但 `hello` 报 `command not found` | 任务槽满（内置 app spawn 失败后回退 shell 命令表） | 运行 `python scripts/l05c_telnet.py <ip> --reclaim-slots "hello"`；或手动 `kill -9` 掉 `mico_statpoint` / `sp_nxreq` / `statpoint` |
+| 助手报 `Vosk model not found` / `No module named vosk` | 未安装语音依赖或未下载模型 | `uv run --no-project --with vosk python ...`；按 [local-voice-assistant.md](local-voice-assistant.md) 下载模型到 `models/vosk-model-small-cn-0.22` |
+| 助手听不到/总是误触发 | VAD 阈值与当前环境底噪不匹配 | 先用 `--transcribe-file` 检查采集到的 WAV；安静环境底噪约 15–25，阈值默认 45，可调 `--threshold`；夜间/小音量可加 `--volume 5` |
+| 说“小爱同学”时本地和云端同时回答 | 小爱云端 `mico_aivs` 仍在监听同一个唤醒词 | 使用 `--wake 本地助手`（或“你好小爱”“小爱小爱”）等不触发云端的唤醒词 |
+| 助手回复没有声音或音量不对 | `aivsproxy lplayer` 播放的是 `/data/local_wav.wav`；媒体音量可能被调低 | 确认上传文件大小一致；先发 `aivsproxy volume 20` 再试；也可改 `--backend mstc` 使用 `MSTC_WAVPlay` |
 | `nsh: xxx: pthread_create failed: 16` | 同上，128 任务槽已满（EBUSY=16） | 同上；若是刚重启，等 30–40 秒让服务启动完再操作 |
 | `kill <pid>` 提示用法错误 | 该 NSH 的 kill 需要显式信号 | 用 `kill -9 <pid>` |
 | `kill: no such task: <pid>` | 任务已退出或 PID 填错 | 用 `ps` 重新确认 PID |

@@ -170,15 +170,18 @@ ap> kill -9 <wifi_recorder 主任务 PID>
 | 多网卡 / Tailscale 主机自动选 IP | 回调 IP 选成 VPN 地址，音箱连不回来 | 脚本优先选同网段 IPv4；仍不对就 `--pc-ip` 指定局域网地址 |
 | 录音文件里有声音但 RMS 很低 | 大概率是底噪（环境安静/没说话） | 看每秒 RMS：安静时约 20–30，说话时会明显升高；也可直接听 WAV 确认 |
 
-## 7. 后续方向（本地语音接管）
+## 7. 本地语音接管闭环（已实现的后续方向）
 
-目前已经打通的是**麦克风音频流**（音箱 → PC），这是本地语音交互的输入侧。完整的本地接管闭环还需要：
+麦克风音频流（音箱 → PC）打通后，本项目已在其上实现了 `scripts/l05c_voice_assistant.py`，详见 [local-voice-assistant.md](local-voice-assistant.md)：
 
-1. **VAD / 唤醒词检测**：对 ch1/ch2 做降噪、AEC（ch0 参考通道可能有帮助）与本地 KWS；
-2. **本地 ASR**：如 Whisper / sherpa-onnx / Vosk 等；
-3. **本地 LLM / 对话编排**：类似 MiGPT 的思路，但跳过小爱云端；
-4. **TTS 播放回音箱**：尚未在本项目中验证，是下一步主要研究目标。可调查的方向包括 `mediaserver`/`micoplayer`/`player_server`、`/data/etc/alsa` 配置、已有内置 app `MSTC_WAVPlay`（工厂测试用，风险未知）以及 uORB/播放服务接口。**不要重蹈 `nxrecorder` 直接操作 `/dev/audio/pcm0c` 导致 HardFault 的覆辙**；
-5. **处理云端语音服务**：目前 `mico_aivs`、`miio_client` 等仍会运行并可能在唤醒时占用麦克风/音频通路；本地接管实验时可能需要研究如何静音/停用云端 ASR 路径，或与其共存；
-6. **音频质量**：ch1/ch2 双麦存在轻微延时差与固定增益差，若要用于 ASR，建议先做通道对齐/降噪再合并。
+1. **VAD / 唤醒词**：能量 VAD（自适应底噪）切分语句，Vosk 离线中文模型识别文本后匹配唤醒词（默认 `小爱同学` / `你好小爱` / `小爱小爱` / `本地助手`；建议用非默认唤醒词避免同时触发小爱云端）；
+2. **本地 ASR**：Vosk `vosk-model-small-cn-0.22`（约 42 MB，离线 CPU 运行）；
+3. **本地命令 / LLM**：内置时间、日期、音量、复述等本地命令；可用 `--llm-url` 接入任意 OpenAI 兼容本地大模型服务（默认不附带模型）；
+4. **TTS 播放回音箱**：已打通两条纯网络路径：
+   - **`aivsproxy lplayer`（默认）**：Windows SAPI 生成 16 kHz WAV → HTTP + 内置 `curl` 上传到 `/data/local_wav.wav` → `aivsproxy lplayer 1` 由 `mico_aivs` 的 `LocalPlayer` 播放（`lplayer 0` 停止），使用正常媒体焦点/音量，`aivsproxy volume 0~100` 可调音量；
+   - **`MSTC_WAVPlay`（备用）**：工厂内置 app 封装 NxPlayer `device /dev/audio/pcm0p` + `playraw <file> 1 16 48000`，要求 48 kHz 单声道 s16le 裸 PCM，`--backend mstc` 会自动转换。
+   - 注意：**仍然不要用 `nxrecorder` 直接操作 `/dev/audio/pcm0c`**，会 HardFault；
+5. **云端共存**：`mico_aivs`、`miio_client` 仍会运行；本地助手目前通过自定义唤醒词与之共存，如何在局域网侧静音/停用云端语音抢占同时保留本地麦克风流仍值得继续研究；
+6. **音频质量**：ch1/ch2 双麦存在轻微延时差与增益差，目前简单平均为单声道；更精细的对齐/降噪/AEC 可继续提升 ASR 准确率。
 
 欢迎有相关经验的贡献者继续完善这一部分。

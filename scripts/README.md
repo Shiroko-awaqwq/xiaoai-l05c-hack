@@ -1,8 +1,8 @@
 # 脚本说明
 
-所有脚本默认在仓库根目录运行，产物放在 `backup/`（已 gitignore）或 `--out` 指定的位置。依赖：Python 3.9+、`pyserial`（见根目录 `requirements.txt`）。
+所有脚本默认在仓库根目录运行，产物放在 `backup/`（已 gitignore）或 `--out` 指定的位置。依赖：Python 3.9+、`pyserial`（见根目录 `requirements.txt`）；本地语音助手还需要 `vosk`（见 `requirements-voice.txt`）。
 
-> 若使用 `uv` 临时环境：`uv run --no-project --with pyserial python scripts/xxx.py ...`
+> 若使用 `uv` 临时环境：`uv run --no-project --with pyserial python scripts/xxx.py ...`；语音助手：`uv run --no-project --with vosk python scripts/l05c_voice_assistant.py ...`
 
 ## 串口 Flash 工具
 
@@ -150,10 +150,32 @@ python scripts/l05c_stream_listener.py --bind 0.0.0.0 --port 19000 --seconds 10 
 
 只负责监听音箱连接、保存原始 3ch PCM、统计字节数/帧数/RMS/峰值；适合调试或自己写控制逻辑时使用。
 
+### `l05c_voice_assistant.py` — 本地语音助手闭环（纯 WiFi / 离线 ASR / 本地 TTS）
+
+```bash
+# 首次下载 Vosk 离线中文小模型到 models/vosk-model-small-cn-0.22（约 42 MB）
+uv run --no-project --with vosk python scripts/l05c_voice_assistant.py \
+  --speaker-ip 192.168.1.50 --wake 本地助手 --volume 5
+```
+
+流程：等任务槽稳定 → 释放槽位并启动 `wifi_recorder`/`uorb_wifi_recorder` → 持续接收 3ch PCM → 能量 VAD 断句 → Vosk 离线中文识别 → 唤醒词判断 → 本地命令（时间/日期/音量/复述/自我介绍）或 `--llm-url` 本地 LLM → Windows SAPI 合成 16 kHz WAV → HTTP 上传到 `/data/local_wav.wav` → `aivsproxy lplayer 1` 播放（`--backend mstc` 则转 48 kHz raw 用 `MSTC_WAVPlay`）。
+
+常用调试参数：
+```bash
+--transcribe-file <16k_mono.wav>      # 只测试 Vosk 识别与唤醒词
+--text-command "现在几点了" --no-play # 离线测试回复与 TTS 合成，不发声
+--run-seconds 8 --no-play             # 实时采集 8 秒后自动清理退出
+--llm-url http://127.0.0.1:11434/v1/chat/completions --llm-model qwen2.5:0.5b
+--wake <唤醒词>（可重复） --volume <0-100> --no-save-utterances
+```
+
+详细说明见 [../docs/local-voice-assistant.md](../docs/local-voice-assistant.md)。
+
 ## 典型顺序
 
 1. `xiaoai_dump.py` 备份；
 2. `xiaoai_patch_login.py` → `xiaoai_patch_ota_disable.py` → `xiaoai_patch_telnetd.py` → `xiaoai_patch_hardening.py`；
 3. 拔掉串口，重启音箱等 30–40 秒；
 4. `l05c_telnet.py <ip> --reclaim-slots "getprop model"` 验证网络 Shell；
-5. `l05c_capture.py --transport telnet --speaker-ip <ip> --seconds 10` 抓取。
+5. `l05c_capture.py --transport telnet --speaker-ip <ip> --seconds 10` 抓取；
+6. 下载 Vosk 模型后，`l05c_voice_assistant.py --speaker-ip <ip> --wake 本地助手 --volume 5` 体验本地语音闭环。

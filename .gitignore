@@ -11,6 +11,9 @@ capture_*
 tools/
 drivers/
 
+# Local speech models (Vosk etc., downloaded separately; gitignored)
+models/
+
 # Python
 __pycache__/
 *.py[cod]
