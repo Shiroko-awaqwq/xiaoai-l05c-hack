@@ -103,7 +103,7 @@ python scripts/l05c_capture.py --transport serial --port-serial COM5 \
 
 1. 启动 PC TCP 监听器（默认 10 秒内等待音箱连接）。
 2. 通过 telnet 连接 `ap>`，轮询 `ps` 等任务数稳定（`used >= 120` 且连续两次不变，避免开机爬坡期）。
-3. 清理残留 `wifi_recorder`/`uorb_wifi_recorder` 主任务与线程；若空闲任务槽 < 5，停止 `mico_statpoint` 组；仍不足则停止 `mico_memory_monitor` 组。
+3. 清理残留 `wifi_recorder`/`uorb_wifi_recorder` 主任务与线程；若空闲任务槽 < 5，停止 `mico_statpoint` 组；仍不足则停止 `mico_memory_monitor` 组（打过补丁 4 后 `mico_statpoint` 已不再自启，脚本会自动按需兜底释放其他槽位）。
 4. `setprop uorb_wifi_recorder.unlock true`、`setprop uorb_wifi_recorder.type wifi`。
 5. 执行 `uorb_wifi_recorder type wifi`，然后后台启动 `wifi_recorder <pc-ip> <tcp-port> &` 和 `uorb_wifi_recorder start &`。
 6. 等待音箱 TCP 连入，采集 `--seconds` 秒原始数据。

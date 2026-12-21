@@ -63,6 +63,23 @@ python scripts/xiaoai_patch_telnetd.py COM5 --reboot-first
 
 只改写块 `[0x668000, 0x670000)`，把 15 字节 `    #ico_ota &\n` 替换为等长 `    telnetd & \n`；校验完成自动发 SYS FLASH_BOOT 启动固件。
 
+### `xiaoai_patch_hardening.py` — 补丁 4：永久释放任务槽 + 封堵 OTA 手动路径
+
+```bash
+python scripts/xiaoai_patch_hardening.py COM5 --reboot-first
+# 关键参数
+#   --current-image   当前设备对应的参考镜像（默认 backup/flash_16mb_login_otaoff_telnet.bin）
+#   --patched-image   输出参考镜像（默认 backup/flash_16mb_login_otaoff_telnet_hardened.bin）
+#   --reboot-first    先重启进入 BootROM
+#   --dry-run         只校验不写入
+```
+
+同时改写两个 32 KiB 块：
+- `[0x668000, 0x670000)`：rcS 中 `0x66A065` 的 `m` → `#`，注释 `    mico_statpoint &\n`，开机后 `mico_statpoint` / `sp_nxreq` / `statpoint` 不再启动，永久省下 3 个任务槽；
+- `[0x168000, 0x170000)`：`0x16B1A8`（VA `0x2C16B1A8` `upgrade_proxy_send_check_start`）前 4 字节 `7f b5 00 23` → `00 20 70 47`（`movs r0,#0; bx lr`），让所有 OTA 检查调用直接 no-op。
+
+两个块分别写入并双基址读回校验，完成后自动发 SYS FLASH_BOOT 启动固件。生成的参考镜像 SHA-256：`6d5af7ebfa1f412c4d7c52bf415a7f748a437c9a335b5c986657202d917790e9`。
+
 ### `xiaoai_console.py` — 开机日志监听
 
 ```bash
@@ -99,7 +116,7 @@ python scripts/l05c_telnet.py 192.168.1.50 -i
 ```
 
 - 连接设备 23 端口，自动去除 telnet IAC 与 `ap>` 提示符噪声。
-- `--reclaim-slots`：打印 `used/free`（总槽 128）；空闲 < 5 时按任务名停止 `mico_statpoint` / `sp_nxreq` / `statpoint` 释放 3 个槽位。
+- `--reclaim-slots`：打印 `used/free`（总槽 128）；空闲 < 5 时按任务名停止 `mico_statpoint` / `sp_nxreq` / `statpoint` 释放 3 个槽位（打过补丁 4 后它们默认不存在，此逻辑作为未打补丁设备或兜底保留）。
 - 可一次传入多条命令，或 `-i` 进入交互模式。
 
 ### `l05c_capture.py` — 一键抓取实时 PCM
@@ -136,7 +153,7 @@ python scripts/l05c_stream_listener.py --bind 0.0.0.0 --port 19000 --seconds 10 
 ## 典型顺序
 
 1. `xiaoai_dump.py` 备份；
-2. `xiaoai_patch_login.py` → `xiaoai_patch_ota_disable.py` → `xiaoai_patch_telnetd.py`；
+2. `xiaoai_patch_login.py` → `xiaoai_patch_ota_disable.py` → `xiaoai_patch_telnetd.py` → `xiaoai_patch_hardening.py`；
 3. 拔掉串口，重启音箱等 30–40 秒；
 4. `l05c_telnet.py <ip> --reclaim-slots "getprop model"` 验证网络 Shell；
 5. `l05c_capture.py --transport telnet --speaker-ip <ip> --seconds 10` 抓取。

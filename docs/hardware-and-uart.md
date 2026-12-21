@@ -69,5 +69,6 @@ Get-PnpDevice -Class Ports | Select-Object Status,FriendlyName,InstanceId
 | `scripts/xiaoai_patch_login.py` | 写入登录绕过补丁 | 见 [patches.md](patches.md) |
 | `scripts/xiaoai_patch_ota_disable.py` | 持久关闭 `mico_ota` | 见 [patches.md](patches.md) |
 | `scripts/xiaoai_patch_telnetd.py` | 开机启动 `telnetd` | 见 [patches.md](patches.md) |
+| `scripts/xiaoai_patch_hardening.py` | 永久注释 `mico_statpoint` 自启 + 封堵 OTA 手动检查路径 | 见 [patches.md](patches.md) |
 
 > 串口助手脚本依赖 `pyserial`。若用 `uv` 临时运行，需要写 `uv run --no-project --with pyserial python scripts/xxx.py ...`。

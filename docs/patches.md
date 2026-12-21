@@ -1,4 +1,4 @@
-# 三个持久补丁：登录绕过、禁用 OTA、开机 telnetd
+# 四个持久补丁：登录绕过、禁用 OTA、开机 telnetd、任务槽与 OTA 残余路径加固
 
 所有补丁都只修改 32 KiB 的 flash 块，脚本在写入前会核对设备当前块与本地参考镜像，写入后双基址读回逐字节校验。补丁按以下顺序叠加：
 
@@ -7,6 +7,9 @@
   └─ xiaoai_patch_login.py        → flash 0x1153CA: 00 f0 bf f8 → 00 20 00 bf
        └─ xiaoai_patch_ota_disable.py → flash 0x66A07A: 'm' → '#'
             └─ xiaoai_patch_telnetd.py → flash 0x66A076..0x66A084: "    #ico_ota &\n" → "    telnetd & \n"
+                 └─ xiaoai_patch_hardening.py
+                      ├─ flash 0x66A065: 'm' → '#'  ("    mico_statpoint &\n" 变注释，永久省 3 个任务槽)
+                      └─ flash 0x16B1A8: 7f b5 00 23 → 00 20 70 47  (upgrade_proxy_send_check_start 直接 return 0)
 ```
 
 > 如果设备已在上一个补丁状态且对应块已经写入，脚本是幂等的（检测到已打补丁会提示并退出，不重复擦写）。
@@ -91,14 +94,12 @@ fi
 
 因此在 rcS 中注释掉 `mico_ota &` 后：开机 `ps` 中不再出现 `mico_ota`，`/data/ota_status` 不再增长，静默定时检查/自动更新路径被关闭。
 
-### 残余的手动升级路径（注意）
+### 残余的手动升级路径（已被补丁 4 封堵）
 
-分析 `mico_aivs` 时发现：当用户在语音/App 侧确认升级提示（播放 `upgrade_now.opus` 之后），`mico_aivs` 在 VA 约 `0x251DAE` 也会调用 `0x16B1A8("ThreadUtil::handleMessage", 0)` 发起升级检查。也就是说：
+分析 `mico_aivs` 时发现：当用户在语音/App 侧确认升级提示（播放 `upgrade_now.opus` 之后），`mico_aivs` 在 VA 约 `0x251DBE` 也会调用 `0x16B1A8("ThreadUtil::handleMessage", 0)` 发起升级检查。两条路径（`mico_ota` 与 `mico_aivs`）最终都汇聚到 VA `0x2C16B1A8` 的 `upgrade_proxy_send_check_start`。
 
-- ✅ 已持久禁用 **静默自动更新守护进程**（最大的变数）；
-- ⚠️ 用户主动语音确认/App 触发的升级路径**可能仍然存在**。
-
-如果你需要更彻底的隔离，可考虑：路由器防火墙/DNS 屏蔽小米 OTA 相关域名、避免在语音中确认升级，或在后续研究中进一步 patch `mico_aivs` 中的调用点/`0x16B1A8`。本项目目前只做了 rcS 禁用，未修改 `mico_aivs`。
+- ✅ 补丁 2 持久禁用 **静默自动更新守护进程**（最大的变数）；
+- ✅ 补丁 4 直接把 `upgrade_proxy_send_check_start` 入口改为 `movs r0,#0; bx lr`（返回 0），使 `mico_ota` 和 `mico_aivs` 的所有调用都变成 no-op，**手动确认升级路径也一并封堵**，详见下文第 4 节。
 
 ### 验证
 
@@ -189,7 +190,7 @@ mico_memory_monitor &
 fi
 ```
 
-上面的 `telnetd &` 行在原始固件中是 `    mico_ota &`；补丁 2 先将 `m` 改为 `#`（`    #ico_ota &`），补丁 3 再把整行 15 字节替换为 `    telnetd & ` + 换行（注意 `&` 后有一个空格再换行，补齐长度）。三行严格等长，romfs 大小不变。
+上面的 `telnetd &` 行在原始固件中是 `    mico_ota &`；补丁 2 先将 `m` 改为 `#`（`    #ico_ota &`），补丁 3 再把整行 15 字节替换为 `    telnetd & ` + 换行（注意 `&` 后有一个空格再换行，补齐长度）。三行严格等长，romfs 大小不变。补丁 4 随后把上方的 `    mico_statpoint &` 改为 `    #ico_statpoint &`（同样只改一个字节）。
 
 ### 验证与安全提醒
 
@@ -197,7 +198,57 @@ fi
 - 这是**无认证的 root 权限 Shell**：能做 `reboot`、`kill`、`setprop`、读写 `/data` 等。请仅在内网使用，**不要在路由器做公网端口映射**，最好放在隔离 IoT VLAN 或用防火墙限制源 IP。不用时可用备份镜像恢复 `0x668000` 块。
 - 如果只是想以后远程调试，也可以把 `telnetd &` 换回 `#ico_ota &`（或保留禁 OTA 的 `#ico_ota &`）来关闭 telnetd。
 
-## 4. 参考：L05C 内置 app 列表（`help` 输出）
+## 4. 持久释放任务槽并封堵手动 OTA 残余路径
+
+这一补丁包含两个互相独立的加固修改，由 `scripts/xiaoai_patch_hardening.py` 一起写入，分别落在两个 32 KiB 块中：
+
+### 4.1 注释 `mico_statpoint` 自启动，永久省下 3 个任务槽
+
+- rcS 中 `    mico_statpoint &\n` 位于 flash **`0x66A061`**，其中字母 `m` 位于 **`0x66A065`**（块 `[0x668000, 0x670000)`）。
+- 将 `0x66A065` 的 `m`（`0x6D`）改为 `#`（`0x23`）：
+
+```text
+原始字节 (0x66A065): 6d   ; "    mico_statpoint &\n"
+补丁字节            : 23   ; "    #ico_statpoint &\n"
+```
+
+- 这行变成 shell 注释后，开机不再启动小米统计服务，`ps` 中不再出现同属一个 GROUP 的 3 个任务：`mico_statpoint`（Task）、`sp_nxreq`（pthread）、`statpoint`（pthread）。
+- 之前只能每次重启后手动 `kill -9` 这 3 个任务来腾出槽位（见 [no-serial-telnet-and-task-slots.md](no-serial-telnet-and-task-slots.md)）；现在它们是永久不启动，`mediaserver`、`mico_aivs`、`miio_client` 等功能不受影响，纯 WiFi 抓流和内置 app 在开机后直接可用。
+- 实测开机稳定后，带 telnet 会话时 `ps` 约 125 行（空闲 3 槽）；抓流脚本仍保留运行时清理逻辑作为兜底（例如必要时停止 `mico_memory_monitor` 组）。
+
+### 4.2 让 `upgrade_proxy_send_check_start` 直接返回 0
+
+- `upgrade_proxy_send_check_start` 函数入口 VA **`0x2C16B1A8`**，对应 flash 偏移 **`0x16B1A8`**（块 `[0x168000, 0x170000)`）。
+- 扫描调用关系可见：
+  - `mico_ota` 守护循环中有两处 `bl 0x2c16b1a8`（约 `0x16B3AA`、`0x16B408`）；
+  - `mico_aivs` 在 `upgrade_now.opus` 播放后的 VA `0x251DBE` 处也有 `bl 0x2c16b1a8`；
+  - 另有一处尾调用 `B.W 0x1B5C0C`。
+- 把函数入口前 4 字节改为立即返回 0：
+
+```text
+原始字节 (0x16B1A8): 7f b5 00 23   ; push {r0-r6,lr} ; movs r3, #0
+补丁字节            : 00 20 70 47   ; movs r0, #0 ; bx lr
+```
+
+- 调用方均能接受返回值 0（表示无需升级）或不使用返回值，因此等于把整个 OTA 检查起点从固件里“拔掉”：即使 `mico_ota` 或 `mico_aivs` 将来被其他路径拉起，也只会得到“检查未触发”的结果。
+- 该函数体本身不再执行（入口第一字节就被替换），不要再指望从这条路径做任何升级操作；如需恢复，应同时写回两个块。
+
+### 脚本、参考镜像与验证
+
+- `scripts/xiaoai_patch_hardening.py` 默认以 `backup/flash_16mb_login_otaoff_telnet.bin` 为基准，生成参考镜像 `backup/flash_16mb_login_otaoff_telnet_hardened.bin`，其 SHA-256 为：
+
+```text
+6d5af7ebfa1f412c4d7c52bf415a7f748a437c9a335b5c986657202d917790e9
+```
+
+- 流程：核验两个旧字节 → 分别擦写 32 KiB 块 → 两个基址（`0x28000000` 与 `0x2C000000`）读回逐字节比较 → 在 programmer 模式发 `SYS FLASH_BOOT` 启动固件。
+- 重启后通过纯 telnet 验证：
+  - `ps` 中无 `mico_statpoint` / `sp_nxreq` / `statpoint` / `mico_ota`；`Telnet daemon` 与 `mico_aivs` 等正常；
+  - `hello` 正常输出 `Hello, World!!`；
+  - `l05c_capture.py --transport telnet --speaker-ip <ip> --seconds 3` 成功抓取约 96,000 B/s 的三通道 PCM，结束后无残留 `wifi_recorder` 任务。
+- 说明：完整 16 MiB dump 的 SHA-256 会因 `/data` 分区在运行中持续变化而不同于本地参考镜像（本项目实测差异全部位于 `0x8EC000` 之后的动态数据区，代码与 romfs 区仅有上述两处补丁差异），属于正常现象；校验时应比较对应 32 KiB 块的字节或先屏蔽 `/data` 区。
+
+## 5. 参考：L05C 内置 app 列表（`help` 输出）
 
 通过 telnet/串口执行 `help` 可见（供其他研究者参考可用内置程序）：
 

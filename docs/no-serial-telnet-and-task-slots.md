@@ -144,7 +144,7 @@ echo [14334:100]
 - 如果仍 `free < 4`，再退而停止 `mico_memory_monitor` / `mico_memory_manager` 释放额外槽位（兜底）；
 - 抓取前还会清理残留的 `wifi_recorder` 主任务及其同 GROUP 的发送线程、残留 `uorb_wifi_recorder`。
 
-> 这些 kill 是**运行时**操作，重启后 `mico_statpoint` 会随 rcS 再次启动，需要重新执行。脚本每次运行会自动处理。若想永久移除，可自行 patch rcS 中 `    mico_statpoint &\n` 这一行（本项目未默认这么做，保留更多系统功能、也方便随时恢复）。
+> 这些 kill 是**运行时**操作，重启后 `mico_statpoint` 会随 rcS 再次启动，需要重新执行。脚本每次运行会自动处理。若想永久移除，可使用补丁 4 `scripts/xiaoai_patch_hardening.py`：它把 rcS 中 `    mico_statpoint &\n`（`0x66A061` 起，'m' 在 `0x66A065`）注释为 `    #ico_statpoint &\n`，开机不再启动统计服务，永久省下 3 个槽位（本项目最终设备已打上该补丁；脚本里的运行时 kill 逻辑仍保留作为未打补丁设备/兜底）。
 
 ## 5. 重启后的时序坑
 

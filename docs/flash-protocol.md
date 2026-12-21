@@ -123,7 +123,7 @@ seq = 0xC1 + chunk_index   （本项目单块只写一次，chunk_index = 0，se
 
 ### 重要经验
 
-- **正确启动方式**：写块/校验完成后，趁 programmer 仍在运行，直接发送 **SYS FLASH_BOOT**（`BE 00 seq 01 F3 cs`）。`xiaoai_patch_telnetd.py` 与修复后的 `xiaoai_patch_ota_disable.py --boot-after` 都使用此方法。
+- **正确启动方式**：写块/校验完成后，趁 programmer 仍在运行，直接发送 **SYS FLASH_BOOT**（`BE 00 seq 01 F3 cs`）。`xiaoai_patch_telnetd.py`、`xiaoai_patch_hardening.py` 与修复后的 `xiaoai_patch_ota_disable.py --boot-after` 都使用此方法。
 - **错误路径**：先发 `SYS REBOOT`（`BE 00 seq 01 F1 cs`）让设备回到 bootloader，再在 bootloader 阶段发送 FLASH_BOOT（`BE 00 seq 01 F3 cs`）在 L05C 1.68.2 上**无法启动**：设备会一直反复输出 BootROM SYNC（`BE 50 <seq> 03 00 00 01 ...`），看起来像卡住。此时不要慌，也不要乱写 flash。
 - **救砖/恢复**：重新让脚本握手 SYNC（收到阶段 2 `0x02`）、加载 programmer（若尚未运行）、然后直接发 SYS FLASH_BOOT 即可回到固件；或者干脆给音箱断电再上电冷启动。设备固件本身没有被破坏，只是卡在下载模式。
 - 任何时候都优先保留原始 16 MiB 备份，并能通过 BootROM 重新写入任意原始 32 KiB 块。
@@ -138,5 +138,6 @@ seq = 0xC1 + chunk_index   （本项目单块只写一次，chunk_index = 0，se
 | `backup/flash_16mb_login.bin` | 0x1153CA 登录补丁 | `de839da0cc37ce1b9ec1b1d22972050da15e22ed1d233e23f7bedd410697c7ab` |
 | `backup/flash_16mb_login_otaoff.bin` | + 0x66A07A 禁 OTA | `ff2d1885bafaebd7959f324dcc2b0d58c713cd9c19eb972bef1b48003621cbea` |
 | `backup/flash_16mb_login_otaoff_telnet.bin` | + 0x66A076 telnetd 行 | `45540c7973b8181c0882f11e5faa737f1fff941c8b99621e907ace31d1904a47` |
+| `backup/flash_16mb_login_otaoff_telnet_hardened.bin` | + 0x66A065 注释 statpoint + 0x16B1A8 OTA 检查 no-op | `6d5af7ebfa1f412c4d7c52bf415a7f748a437c9a335b5c986657202d917790e9` |
 
-（`backup/flash_16mb_patched.bin`、`flash_16mb_root_otaoff.bin`、`flash_16mb_root_telnet.bin` 是本地研究时使用的旧文件名，内容与上表对应阶段相同。）
+（`backup/flash_16mb_patched.bin`、`flash_16mb_root_otaoff.bin`、`flash_16mb_root_telnet.bin`、`flash_16mb_final.bin` 是本地研究时使用的旧文件名，内容与上表对应阶段相同。实际设备运行后 `/data` 等动态分区会变化，因此从设备重新 dump 的 16 MiB 文件 SHA-256 可能与上表不同；校验时只需逐字节比较补丁所在的 32 KiB 块，或忽略 `0x8EC000` 之后的动态数据区。）
