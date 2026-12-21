@@ -1,0 +1,141 @@
+# 脚本说明
+
+所有脚本默认在仓库根目录运行，产物放在 `backup/`（已 gitignore）或 `--out` 指定的位置。依赖：Python 3.9+、`pyserial`（见根目录 `requirements.txt`）。
+
+> 若使用 `uv` 临时环境：`uv run --no-project --with pyserial python scripts/xxx.py ...`
+
+## 串口 Flash 工具
+
+### `xiaoai_dump.py` — 只读 dump 16 MiB flash
+
+```bash
+python scripts/xiaoai_dump.py COM5 --out backup/flash_16mb.bin
+# 可选参数
+#   --blob tools/bestool-py/payload/programmer2001.bin  programmer 文件
+#   --wait 900            等待 BootROM SYNC 的最长秒数
+#   --size 0x1000000      读取大小
+#   --chunk 0x4000        单次 BULK_READ 大小
+#   --offset 0x... --resume   从已有输出文件续传
+```
+
+流程：等待 BootROM SYNC 两阶段握手 → 加载 programmer（若尚未运行）→ 探测读取基址（验证 `0x80000` 处魔数 `1C EC 57 BE`）→ 周期 resync → 分块读取 → 输出 SHA-256。**不发送任何擦除/写入命令**。
+
+### `xiaoai_patch_login.py` — 补丁 1：登录检查绕过
+
+```bash
+python scripts/xiaoai_patch_login.py COM5 --backup backup/flash_16mb.bin --reboot-first
+# 关键参数
+#   --backup          原始 16 MiB 备份（默认 backup/flash_16mb.bin）
+#   --patched-image   生成的本地参考镜像（默认 backup/flash_16mb_login.bin）
+#   --dry-run         只做校验和生成参考镜像，不写设备
+#   --reboot-first    先向运行中的串口 Shell 发送 reboot 再等待 BootROM SYNC
+```
+
+只改写块 `[0x110000, 0x118000)`，补丁位置 `0x1153CA`：`00 f0 bf f8` → `00 20 00 bf`。写入前核对设备原块等于备份，写入后双基址读回验证。
+
+### `xiaoai_patch_ota_disable.py` — 补丁 2：禁用 `mico_ota` 自启动
+
+```bash
+python scripts/xiaoai_patch_ota_disable.py COM5 --reboot-first --boot-after
+# 关键参数
+#   --backup          原始备份（默认 backup/flash_16mb.bin）
+#   --base-image      已含登录补丁的参考镜像（默认 backup/flash_16mb_login.bin）
+#   --patched-image   输出参考镜像（默认 backup/flash_16mb_login_otaoff.bin）
+#   --reboot-first    先重启进入 BootROM
+#   --boot-after      校验完成后在 programmer 模式发送 SYS FLASH_BOOT 直接启动固件
+#   --dry-run         只校验不写入
+```
+
+只改写块 `[0x668000, 0x670000)`，把 rcS 中 `0x66A07A` 的 `m` 改为 `#`，使 `mico_ota &` 成为注释。
+
+### `xiaoai_patch_telnetd.py` — 补丁 3：开机自动 `telnetd`
+
+```bash
+python scripts/xiaoai_patch_telnetd.py COM5 --reboot-first
+# 关键参数
+#   --backup          原始备份（默认 backup/flash_16mb.bin）
+#   --current-image   当前设备对应的参考镜像（默认 backup/flash_16mb_login_otaoff.bin）
+#   --patched-image   输出参考镜像（默认 backup/flash_16mb_login_otaoff_telnet.bin）
+#   --reboot-first    先重启进入 BootROM
+#   --dry-run         只校验不写入
+```
+
+只改写块 `[0x668000, 0x670000)`，把 15 字节 `    #ico_ota &\n` 替换为等长 `    telnetd & \n`；校验完成自动发 SYS FLASH_BOOT 启动固件。
+
+### `xiaoai_console.py` — 开机日志监听
+
+```bash
+python scripts/xiaoai_console.py COM5 --wait 240 --log backup/console_boot.log
+```
+
+监听串口启动日志并检测 `ap>`/`nsh>`/`login:` 提示符；检测到 `ap>` 后自动发送 `free`、`df -h`、`ps` 等命令并记录输出。脚本对 BootROM SYNC 有诊断性握手尝试，但在 L05C 1.68.2 上 bootloader 阶段的 FLASH_BOOT 不能启动固件，正确启动/救砖方式见 [../docs/flash-protocol.md](../docs/flash-protocol.md)。
+
+### `xiaoai_cmd.py` — 串口执行 NSH 命令
+
+```bash
+python scripts/xiaoai_cmd.py COM5 "ps"
+python scripts/xiaoai_cmd.py COM5 "getprop model" "cat /proc/version"
+```
+
+等待 `ap>` 后逐条发送命令并打印（去除 ANSI 颜色/控制序列），同时写入 `--log`。
+
+### `xiaoai_try.py` — 串口执行命令 + 定时按键
+
+```bash
+python scripts/xiaoai_try.py COM5 --wait 5 --after 3:ctrl-c "uorb_wifi_recorder start"
+```
+
+适合运行会阻塞前台的命令并在指定秒数后发送 `ctrl-c`、`enter` 或 `line:<text>`（例如在另一窗口抓包时定时停止）。
+
+## 网络（无串口）工具
+
+### `l05c_telnet.py` — telnet NSH 客户端 + 任务槽回收
+
+```bash
+python scripts/l05c_telnet.py 192.168.1.50 "ps" "getprop model"
+python scripts/l05c_telnet.py 192.168.1.50 --reclaim-slots "hello"
+python scripts/l05c_telnet.py 192.168.1.50 -i
+```
+
+- 连接设备 23 端口，自动去除 telnet IAC 与 `ap>` 提示符噪声。
+- `--reclaim-slots`：打印 `used/free`（总槽 128）；空闲 < 5 时按任务名停止 `mico_statpoint` / `sp_nxreq` / `statpoint` 释放 3 个槽位。
+- 可一次传入多条命令，或 `-i` 进入交互模式。
+
+### `l05c_capture.py` — 一键抓取实时 PCM
+
+```bash
+python scripts/l05c_capture.py --transport telnet --speaker-ip 192.168.1.50 --seconds 10 --out-prefix capture_voice
+python scripts/l05c_capture.py --transport serial --port-serial COM5 --speaker-ip 192.168.1.50 --pc-ip 192.168.1.100 --seconds 10
+```
+
+参数：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--transport` | `telnet` | `telnet`（纯 WiFi 控制）或 `serial` |
+| `--speaker-ip` | 无（telnet 必填） | 音箱 IP；用于 telnet 连接及自动推断回调 IP |
+| `--telnet-port` | `23` | telnetd 端口 |
+| `--port-serial` | `COM5` | 串口设备（serial 模式） |
+| `--pc-ip` | 自动（telnet） | 音箱回调 PC 的地址；telnet 模式优先选取与音箱同网段的本地 IPv4；serial 模式必填 |
+| `--listen-bind` | `0.0.0.0` | PC 监听绑定地址 |
+| `--tcp-port` | `19000` | 音频 TCP 端口，需放行防火墙 |
+| `--seconds` | `10` | 采集秒数 |
+| `--out-prefix` | `capture_voice` | 输出前缀，生成 `.raw` / `.stereo.wav` / `.mono.wav` |
+
+自动行为：等任务数稳定 → 清理残留 recorder → 按需回收任务槽 → `setprop unlock/type` → 启动 `wifi_recorder` 与 `uorb_wifi_recorder` → 接收并分析保存 → 停止并清理。
+
+### `l05c_stream_listener.py` — 独立 TCP 监听器
+
+```bash
+python scripts/l05c_stream_listener.py --bind 0.0.0.0 --port 19000 --seconds 10 --out live_pcm.raw
+```
+
+只负责监听音箱连接、保存原始 3ch PCM、统计字节数/帧数/RMS/峰值；适合调试或自己写控制逻辑时使用。
+
+## 典型顺序
+
+1. `xiaoai_dump.py` 备份；
+2. `xiaoai_patch_login.py` → `xiaoai_patch_ota_disable.py` → `xiaoai_patch_telnetd.py`；
+3. 拔掉串口，重启音箱等 30–40 秒；
+4. `l05c_telnet.py <ip> --reclaim-slots "getprop model"` 验证网络 Shell；
+5. `l05c_capture.py --transport telnet --speaker-ip <ip> --seconds 10` 抓取。

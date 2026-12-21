@@ -1,0 +1,223 @@
+# 小爱音箱 Play 增强版 L05C 研究工具集（BES2300 / NuttX 1.68.2）
+
+> 在 **小爱音箱 Play 增强版 L05C** 上：持久化免登录 root Shell、持久关闭自动更新、通过 WiFi telnet 无串口控制，并利用固件自带的 `wifi_recorder` + `uorb_wifi_recorder` 把三通道麦克风 PCM 实时流式传输到局域网 PC。
+>
+> 所有研究均在**自己拥有的设备**上完成，目标是探索本地语音接管 / 本地 AI 语音交互的可行性，摆脱对云端语音链路的依赖。这里公开的是**工具、偏移地址、协议分析与踩坑经验**，不包含任何小米固件、完整 flash 转储或第三方受版权保护的二进制。
+
+**English TL;DR** — Research toolkit for the Xiaomi Xiaoai Speaker Play Enhanced (L05C, BES2300/best2001, NuttX 1.68.2, 16 MiB SPI flash). It documents and scripts: UART flash dump/patch, a persistent login bypass, disabling the `mico_ota` autostart, auto-starting the stock `telnetd` for cable-free root shell over LAN, diagnosing the 128-task-slot limit that breaks built-in apps, and streaming live 3-channel 16 kHz PCM from the stock `wifi_recorder` / `uorb_wifi_recorder` apps to a PC. Firmware and third-party payload blobs are **not** redistributed.
+
+---
+
+## ⚠️ 风险与适用范围（先读）
+
+- **仅适用于已验证的固件版本**：`MiAiSoundbox-L05C 1.68.2`（`NuttX version 0.0.0 1.68.2 Nov 24 2025 15:38:36`，16 MiB flash）。其他版本 / 型号（L05B、L05C 其他固件等）字节布局几乎肯定不同，**不要照搬写 flash**。脚本在写入前会检查原始字节是否与已知备份匹配，不匹配会中止。
+- **刷机有变砖风险**。请先完整备份 16 MiB flash 并离线保存；只做最小范围的 32 KiB 块级修改；每一步都从读回数据校验。出问题可用 BootROM + programmer 重新写回备份块（见 [docs/troubleshooting.md](docs/troubleshooting.md)）。
+- **`telnetd` 是无密码的 root Shell**，只监听在设备局域网 IP 的 23 端口。任何能连到该端口的人都能拿到 root 控制权。**不要做端口映射到公网**，建议放在隔离的 IoT VLAN / 防火墙后，不用时恢复原始 rcS 补丁。
+- 本文档中的地址、函数名、行为来自对当前固件的静态/动态分析；不同批次可能不同，**请以你自己设备的备份与读数验证为准**。
+- 本项目仅用于学习、研究与互操作探索；请遵守当地法律法规与设备使用条款。
+
+---
+
+## 已实现的功能
+
+| 功能 | 状态 | 说明 |
+| --- | --- | --- |
+| CH340 UART 读取 16 MiB flash | ✅ | [scripts/xiaoai_dump.py](scripts/xiaoai_dump.py) |
+| 持久绕过 NSH 登录检查 | ✅ | 修改 flash `0x1153CA` 处 4 字节，重启后串口直接 `ap>` |
+| 持久禁用 `mico_ota` 自动更新守护进程 | ✅ | 修改 rcS 单个字节，重启后 `ps` 中无 `mico_ota` |
+| 开机自动启动 `telnetd`，无串口 root Shell | ✅ | 用同样长度 15 字节替换 rcS 中 `mico_ota` 行 |
+| 解决 telnet 下内置程序无法运行（任务槽满） | ✅ | 识别 128 任务槽限制，按需停止非关键统计任务释放槽位 |
+| 纯 WiFi 实时抓取三通道麦克风 PCM | ✅ | `wifi_recorder` + `uorb_wifi_recorder` → TCP → PC，16 kHz / s16le / 3ch |
+| 本地唤醒词 / ASR / LLM / TTS 播放闭环 | 🚧 | 尚未完成，仓库记录了已探明的音频入口与后续研究方向 |
+
+> 备注：`mico_ota` 的 rcS 自启动被禁用后，静默定时检查不会再跑；但 `mico_aivs` 在中文字音确认升级提示（`upgrade_now.opus`）后还有一条手动升级调用路径。详见 [docs/patches.md](docs/patches.md#2-持久关闭自动更新-mico_ota)。
+
+---
+
+## 目录结构
+
+```text
+xiaoai-l05c-hack/
+├── README.md
+├── LICENSE
+├── requirements.txt
+├── docs/
+│   ├── hardware-and-uart.md           # 硬件、拆机焊接、串口与开机行为
+│   ├── flash-protocol.md              # BES UART 协议、地址映射、读写/启动坑
+│   ├── patches.md                     # 登录绕过 / 禁 OTA / telnetd 三个持久补丁
+│   ├── no-serial-telnet-and-task-slots.md  # 无串口控制与 128 任务槽根因分析
+│   ├── audio-capture.md               # 内置录音程序、PCM 格式與抓取流程
+│   ├── troubleshooting.md             # 常见故障排查与救砖
+│   └── references.md                  # 上游项目与致谢
+└── scripts/
+    ├── README.md
+    ├── xiaoai_dump.py                 # 只读 dump 16 MiB flash
+    ├── xiaoai_patch_login.py          # 补丁 1：登录检查绕过
+    ├── xiaoai_patch_ota_disable.py    # 补丁 2：禁用 mico_ota 自启动
+    ├── xiaoai_patch_telnetd.py        # 补丁 3：开机自动 telnetd
+    ├── xiaoai_console.py              # 监听开机日志 / 检测 ap> 提示符
+    ├── xiaoai_cmd.py                  # 串口执行 NSH 命令
+    ├── xiaoai_try.py                  # 串口执行命令并支持定时按键（Ctrl-C 等）
+    ├── l05c_telnet.py                 # telnet NSH 客户端 + 任务槽回收
+    ├── l05c_capture.py                # 一键抓取三通道 PCM 并导出 WAV
+    └── l05c_stream_listener.py        # 独立 TCP 监听器（调试用）
+```
+
+> `tools/bestool-py/` 不随本仓库分发。请按下方步骤自行克隆上游仓库以获取 `programmer2001.bin`（该 payload 版权归 BES，见上游说明）。
+
+---
+
+## 快速开始
+
+### 0. 准备
+
+- Windows / Linux / macOS + Python 3.9+（本项目在 Windows 11 + Python 3.14 下验证）
+- 安装依赖：`pip install -r requirements.txt`（主要是 `pyserial`）
+- CH340 USB-TTL（3.3V TTL，921600 8N1，无流控），接 L05C 测试点 `TX0` / `RX0` / `TP7` 中的信号与地线（务必用万用表确认地线；CH340 与主板共地；不要向主板 IO 灌 5V）
+- 克隆上游 payload 工具（仅用于取得 programmer 二进制）：
+
+```bash
+mkdir -p tools
+git clone https://github.com/fantomgs/bestool-py tools/bestool-py
+# 默认使用的 payload 路径：
+# tools/bestool-py/payload/programmer2001.bin
+```
+
+- 工作目录建议在仓库根目录执行命令，产物默认写入 `backup/`（已被 `.gitignore` 忽略）。
+
+### 1. 完整备份 flash（只读）
+
+先给音箱断电，运行命令等待 BootROM SYNC，再给音箱上电（12V）：
+
+```bash
+python scripts/xiaoai_dump.py COM5 --out backup/flash_16mb.bin
+# 可选：指定等待秒数 / 从偏移续传
+python scripts/xiaoai_dump.py COM5 --out backup/flash_16mb.bin --wait 900
+```
+
+校验 SHA-256 并另存一份离线备份。本项目使用的原始 1.68.2 备份哈希：
+
+```text
+be0f2bec1078a171b0ae995333833e0b3c9fc1a6a8bf130572acaf2080ed57aa  flash_16mb.bin
+```
+
+> 固件文件 `mico_832ff_1.68.2_nuttx.bin`（NuttX 部分，8,264,836 字节）SHA-256：`5aa56ae9abc406ab92b398f14e7b6936a82fb1d43ea61b5f0a46c7a1ff687852`。完整 16 MiB flash 含设备序列号/DID/KEY 等个人凭据，**不要公开上传**。
+
+### 2. 打补丁（按顺序，每步都会先读设备原块比对再写 32 KiB 并读回校验）
+
+脚本默认会等待 BootROM SYNC / 自动加载 programmer。设备当前运行着 NuttX 时，可加 `--reboot-first`，脚本会通过串口发送 `reboot` 并等待 BootROM SYNC（需要串口已登录且能收发）。
+
+```bash
+# 补丁 1：登录检查绕过（块 0x110000，偏移 0x1153CA）
+python scripts/xiaoai_patch_login.py COM5 --reboot-first --boot-after
+
+# 补丁 2：关闭 mico_ota 自启动（块 0x668000，偏移 0x66A07A: 'm' -> '#'）
+#   --boot-after 会在 programmer 仍运行时发送 SYS FLASH_BOOT 让设备直接启动
+python scripts/xiaoai_patch_ota_disable.py COM5 --reboot-first --boot-after
+
+# 补丁 3：同一 rcS 行改为 "    telnetd & \n"，开机自动启动 telnetd
+python scripts/xiaoai_patch_telnetd.py COM5 --reboot-first
+```
+
+> 每个补丁脚本都会生成本地参考镜像（`backup/flash_16mb_login.bin`、`backup/flash_16mb_login_otaoff.bin`、`backup/flash_16mb_login_otaoff_telnet.bin`），后续补丁默认以前一个镜像为基准。参考镜像哈希见 [docs/patches.md](docs/patches.md)。
+
+> **启动注意**：写入校验完成后，本机验证有效的方法是**在 programmer 仍在运行时发送 `SYS FLASH_BOOT`（`BE 00 seq 01 F3 cs`）**；先发 `SYS REBOOT` 再在 bootloader 里发 FLASH_BOOT 在该固件上**不会启动**。补丁 3 脚本自动执行；补丁 1/2 可给设备断电重启或加 `--boot-after`。详见 [docs/flash-protocol.md](docs/flash-protocol.md#启动与退出容易踩的坑)。
+
+### 3. 无串口使用：连接 telnetd root Shell
+
+补丁 3 生效并重启后，等待约 12 秒 telnet 端口就会回来，但系统服务仍在陆续启动，**建议等 30–40 秒**让任务数稳定后再操作内置程序。
+
+```bash
+# 查看任务槽与基本信息（--reclaim-slots 会在槽位紧张时停止非关键统计任务）
+python scripts/l05c_telnet.py <音箱IP> --reclaim-slots "ps" "getprop model"
+
+# 交互式 shell（部分 NSH 内建命令可直接跑；内置 app 需要空闲任务槽）
+python scripts/l05c_telnet.py <音箱IP> -i
+```
+
+此时串口线可以拔掉。日常控制只依赖局域网和 telnetd。
+
+### 4. 纯 WiFi 抓取实时麦克风 PCM
+
+1. PC 防火墙放行入站 TCP 19000（或你自定义的 `--tcp-port`），否则音箱 `wifi_recorder` 连不回来。
+2. 运行：
+
+```bash
+python scripts/l05c_capture.py --transport telnet --speaker-ip <音箱IP> --seconds 10 --out-prefix capture_voice
+```
+
+脚本会：
+- 连接 telnetd，等任务数稳定，自动清理残留 recorder，按需停止 `mico_statpoint` 组释放任务槽；
+- 设置运行时属性 `uorb_wifi_recorder.unlock=true`、`uorb_wifi_recorder.type wifi`；
+- 在 PC 监听 TCP 端口，启动音箱上的 `wifi_recorder <pc-ip> <port> &` 与 `uorb_wifi_recorder start &`；
+- 自动推断回调 IP（多网卡/VPN 环境优先选与音箱同网段的本地 IPv4，也可用 `--pc-ip` 显式指定）；
+- 截取后停止 `uorb_wifi_recorder`，并 kill 掉 `wifi_recorder` 及其发送线程；
+- 输出 `<prefix>.raw`（3ch s16le 16 kHz 交织）、`<prefix>.stereo.wav`（ch1/ch2 双麦）、`<prefix>.mono.wav`（双麦平均）以及 RMS/峰值统计。
+
+串口备用方式：
+
+```bash
+python scripts/l05c_capture.py --transport serial --port-serial COM5 --speaker-ip <音箱IP> --pc-ip <PC在局域网IP> --seconds 10
+```
+
+格式、抓取流程与坑详见 [docs/audio-capture.md](docs/audio-capture.md)。
+
+---
+
+## 核心发现与踩坑速览
+
+1. **地址模型**：运行时 VA = `0x2C000000 + flash 偏移`；读写时 programmer 暴露两个别名基址（本项目读用 `0x28000000`，写用 `0x2C000000`），写入/读回需要从两个基址分别核对。固件魔数 `1C EC 57 BE` 位于偏移 `0x80000`。
+2. **BES UART 包**：`BE <cmd> <seq> <len> <data...> <checksum>`，`checksum = (0xFF - sum(pkt) & 0xFF) & 0xFF`。BootROM 两阶段 SYNC：`0x00` → `0x02`；programmer 加载走 CODE_INFO `0x53` / CODE `0x54` / RUN `0x55`，之后返回 SECTOR_SIZE `0x60`。
+3. **启动坑**：在 programmer 运行时直接发 `SYS FLASH_BOOT`（`00 01 F3`）即可启动固件；`SYS REBOOT`（`00 01 F1`）回到 BootROM/bootloader 后再发 FLASH_BOOT 在本机不工作，设备会停在 BootROM SYNC。救砖：重新握手、加载 programmer、再发 SYS FLASH_BOOT。
+4. **登录绕过**：`nsh_session`（VA `0x2C1153B4`）在 flash `0x1153CA` 的 `bl #0x2c11554c`（`00 f0 bf f8`）改为 `movs r0,#0; nop`（`00 20 00 bf`），跳过登录检查。串口提示符为 `ap> `（字符串在 `0x2C557784`）。重启持久生效。
+5. **禁用自动更新**：romfs 中 `/etc/init.d/rcS` 位于 flash `0x669D68` 起，正常分支末尾有一行 `    mico_ota &\n`（起始 `0x66A076`，'m' 在 `0x66A07A`）。把 'm' 改为 '#' 变成注释即可阻止 `mico_ota` 守护进程启动。其主函数位于 VA `0x2C16B340`，每 60 秒检查一次，在本地时间 02:45–03:15 窗口满足条件时调用 `upgrade_proxy_send_check_start` 触发云端检查。
+6. **telnetd**：rcS 的工厂测试分支原本就启动 `telnetd &`，正常分支没有。把禁 OTA 后的 `    #ico_ota &\n`（同样 15 字节）替换为 `    telnetd & \n`，就得到开机自启、无需串口的 NSH `ap>` Shell。**无鉴权，务必仅限内网。**
+7. **telnet 下内置程序“command not found” / `pthread_create failed: 16` 的真相**：NuttX 只配置了 **128 个任务槽（`CONFIG_MAX_TASKS=128`）**，系统常驻线程与小米服务占了约 124 个；telnetd 自身（daemon / io / session）+ 残留任务会把表填满。表满时 `pthread_create` 扫描 128 项 TCB 表（RAM `0x3400FFEC`，项长 12 字节）失败并返回 `EBUSY=16`；NSH 内置 app 启动失败后回退到 shell 命令表，于是显示 `command not found`。**用 shell 内建命令 `kill -9` 停掉 `mico_statpoint` / `sp_nxreq` / `statpoint` 三个非关键任务即可释放 3 个槽位**，内置 app 立即恢复正常。
+8. **重启时序**：重启后约 12 秒 telnet 可连，但服务仍在创建线程；过早操作可能在启动过程中槽位瞬间被填满而失败，等约 40 秒（脚本会自动等任务数稳定）即可。
+9. **录音属性不持久**：`uorb_wifi_recorder.unlock=true` 与 `uorb_wifi_recorder.type wifi` 是运行时属性，重启丢失；每次抓取前需 `setprop`（脚本已自动处理）。
+10. **音频格式**：16 kHz、16-bit signed little-endian、3 通道交织；ch0 是几乎恒为 0 的参考通道，ch1/ch2 为双麦（相关系数约 0.906）；速率稳定 96,000 字节/秒；空闲时也持续出流。
+11. **不要用 `nxrecorder` 操作 `/dev/audio/pcm0c`**：实测 `nxrecorder` → `device /dev/audio/pcm0c` → `recordraw /data/rec_test.pcm 2 16 16000 4` 触发 `arm_hardfault: Hard Fault escalation`，随后设备自动重启。`mediatool ccreate` 也返回 EINVAL(-22)。请使用内置 `wifi_recorder` + `uorb_wifi_recorder` 路线。
+12. **Windows 控制台小坑**：启动日志含非 UTF-8 字节，直接打印可能因 GBK 编码报错；设置 `PYTHONIOENCODING=utf-8`。使用 `uv` 临时环境时 pyserial 要显式 `--with pyserial`。
+
+---
+
+## 文档索引
+
+- [docs/hardware-and-uart.md](docs/hardware-and-uart.md)：设备识别、拆机与串口接线、驱动、开机日志。
+- [docs/flash-protocol.md](docs/flash-protocol.md)：BES UART 协议细节、地址映射、读取/擦除/写入/校验、启动与救砖。
+- [docs/patches.md](docs/patches.md)：三个持久补丁的逆向依据、原始字节、rcS 全文、参考哈希、OTA 机制与残余路径。
+- [docs/no-serial-telnet-and-task-slots.md](docs/no-serial-telnet-and-task-slots.md)：无串口控制、128 任务槽的完整排查过程（含用 `mb` 读运行中 RAM 反汇编的方法）。
+- [docs/audio-capture.md](docs/audio-capture.md)：uORB 音频链路、内置 app 行为、PCM 参数、脚本用法、后续本地语音接管方向。
+- [docs/troubleshooting.md](docs/troubleshooting.md)：常见报错与处理办法、救砖流程。
+- [docs/references.md](docs/references.md)：上游项目、协议来源与致谢。
+- [scripts/README.md](scripts/README.md)：每个脚本的参数与示例。
+
+---
+
+## 上游与致谢
+
+本工作建立在以下开源研究之上，特此致谢：
+
+- [fantomgs/bestool-py](https://github.com/fantomgs/bestool-py)（MIT；BES2300 UART 协议 Python 实现与 `programmer2001.bin` payload 来源）
+- [Ralim/bestool](https://github.com/Ralim/bestool)（Windows 版工具与协议记录，`Notes.md` 是理解 0x53/0x54/0x55/0x61/0x62 的起点）
+- [duhow/xiaoai-patch](https://github.com/duhow/xiaoai-patch) 及 [issue #19](https://github.com/duhow/xiaoai-patch/issues/19)（小爱音箱 L05B 等型号的逆向与补丁思路）
+- [idootop/mi-gpt](https://github.com/idootop/mi-gpt) 与 [Open-XiaoAI](https://github.com/idootop/open-xiaoai)（本地语音接管的思路启发；本项目调研时这些一键方案未覆盖 L05C，因此走上了自研探索路线）
+
+再次强调：**本仓库不包含小米固件、完整 flash 转储、`programmer2001.bin` 或 CH340 厂商驱动**。`programmer` payload 版权归 BES，请从上游 bestool-py 仓库获取并遵循其说明。
+
+---
+
+## 贡献与开源精神
+
+欢迎提交 Issue / PR 补充：
+
+- 其他固件版本 / 批次下这些偏移的差异与适配；
+- 本地唤醒词、VAD、ASR、LLM、TTS 播放接入 L05C 的实现；
+- 更安全的远程控制方式（例如在 telnetd 前加认证、或用自定义内置进程替代无鉴权 telnetd）；
+- 更优雅的任务槽管理（例如定制 rcS 精简常驻服务、或开发能在 128 槽限制下工作的轻量代理）。
+
+请勿提交包含个人设备凭据（序列号、DID、KEY、MAC、WiFi 密码、公网域名/IP）的日志或转储。
+
+## License
+
+[MIT](LICENSE)

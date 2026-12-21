@@ -1,0 +1,24 @@
+# Local flash dumps, backups, captures and logs (may contain device credentials)
+backup/
+*.bin
+*.raw
+*.wav
+*.pcm
+*.log
+capture_*
+
+# Third-party upstream tools cloned locally (e.g. bestool-py with programmer payload)
+tools/
+drivers/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
