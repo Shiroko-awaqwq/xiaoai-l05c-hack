@@ -23,12 +23,13 @@ python scripts/xiaoai_dump.py COM5 --out backup/flash_16mb.bin
 ### `xiaoai_patch_login.py` — 补丁 1：登录检查绕过
 
 ```bash
-python scripts/xiaoai_patch_login.py COM5 --backup backup/flash_16mb.bin --reboot-first
+python scripts/xiaoai_patch_login.py COM5 --backup backup/flash_16mb.bin --reboot-first --boot-after
 # 关键参数
 #   --backup          原始 16 MiB 备份（默认 backup/flash_16mb.bin）
 #   --patched-image   生成的本地参考镜像（默认 backup/flash_16mb_login.bin）
 #   --dry-run         只做校验和生成参考镜像，不写设备
 #   --reboot-first    先向运行中的串口 Shell 发送 reboot 再等待 BootROM SYNC
+#   --boot-after      校验完成后在 programmer 模式发送 SYS FLASH_BOOT 直接启动固件
 ```
 
 只改写块 `[0x110000, 0x118000)`，补丁位置 `0x1153CA`：`00 f0 bf f8` → `00 20 00 bf`。写入前核对设备原块等于备份，写入后双基址读回验证。
