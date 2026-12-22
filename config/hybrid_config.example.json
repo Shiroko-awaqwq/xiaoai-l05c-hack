@@ -20,7 +20,9 @@
     "timeout": 30,
     "max_history_turns": 12,
     "temperature": 0.8,
-    "max_tokens": 350
+    "max_tokens": 350,
+    "stream": true,
+    "stream_chunk_chars": 36
   },
   "ha": {
     "url": "http://192.168.1.1:8123",
@@ -67,5 +69,22 @@
   ],
   "state_file": "data/hybrid_state.json",
   "log_file": "logs/hybrid_assistant.log",
-  "vad_threshold": 120.0
+  "vad_threshold": 120.0,
+  "web": {
+    "enabled": true,
+    "proxy": "",
+    "max_results": 5,
+    "max_tool_rounds": 3,
+    "fetch_max_chars": 5000,
+    "timeout": 10
+  },
+  "agent": {
+    "enabled": true,
+    "session_id": "",
+    "cwd": "",
+    "node_path": "",
+    "timeout_s": 300,
+    "ack": "好的，已经派发给 Claude，完成后告诉你。",
+    "timeout_reply": "任务已经发给 Claude 了，还在处理，稍后可以到会话里看结果。"
+  }
 }

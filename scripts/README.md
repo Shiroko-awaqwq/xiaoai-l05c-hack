@@ -171,7 +171,7 @@ uv run --no-project --with vosk python scripts/l05c_voice_assistant.py \
 
 详细说明见 [../docs/local-voice-assistant.md](../docs/local-voice-assistant.md)。
 
-### `l05c_hybrid_assistant.py` — 混合助手（小米云日常 + 请/AI 模式 DeepSeek）
+### `l05c_hybrid_assistant.py` — 混合助手（小米云日常 + 请/AI 模式 DeepSeek + 流式/联网/派发 Claude）
 
 ```bash
 cp config/hybrid_config.example.json config/hybrid_config.json   # 填入 DeepSeek Key、HA Token/实体
@@ -180,6 +180,9 @@ uv run --no-project --with vosk python scripts/l05c_hybrid_assistant.py \
 ```
 
 - 日常“小爱同学，现在几点”完全不拦截，继续走原厂小米云；只有唤醒后以“请”开头、说“进入AI模式/退出AI模式”，以及云端返回“不会回答/网络问题”等失败话术时才调用 DeepSeek。
+- DeepSeek 走 SSE 流式返回（`llm.stream`），按句号/问号等分句后依次交给 HA 播放文本，边生成边读；`web.enabled` 打开后模型可自动调用 `web_search`（Bing HTML 直连，失败时网站/代理兜底）和 `fetch_url` 抓取正文回答实时问题。
+- 说“小爱同学，请把任务派发给 agent，帮我查一下……”（或“让 agent 帮我……”“把任务转交给 Claude……”）时，脚本通过本机 Claude Code 会话的命名管道把任务消息注入当前 Claude Desktop Code 会话，轮询 JSONL 转录拿到最终回复后分句朗读。Vosk 把 `agent` 识别成“的已经/的一针/俐珍”等也做了兼容。
+- 派发桥依赖 Node.js 连接 Windows 命名管道；目标会话需是 `interactive`/`claude-desktop-3p` 且处于 bypass 权限类（否则 Claude Code 会把跨会话消息挂起等待批准）。配置 `agent.session_id` 可固定目标会话，留空则按 `agent.cwd` 或最新活跃 Desktop 会话选择。
 - 打断只用**单个 telnet 会话**：`aivsproxy volume 0` + `aivsproxy soundBoxCtl 24 &`（尾部 `&` 让 NSH 约 60 ms 返回，后台“退出小爱”查询约 8 秒，不阻塞采集）。回复通过 Home Assistant 的 `notify.send_message` 调小米音箱“播放文本”TTS。
 - 启动时只回收 `mico_memory_monitor` / `mico_ir_agent` 两个小任务组各 2 槽，并每 30 秒复查一次；**切勿 kill `mico_aivs` 组内线程或 `mible*` 等共享服务**，否则可能导致语音服务退出或任务槽耗尽。
 - 人格仿 MiGPT `bot/master/room/systemTemplate`，基于 Miyu legacy 设定改写；对话历史写 `data/hybrid_state.json`（gitignore）；默认 VAD 阈值 120（空闲底噪实测较低，旧默认 45 易误触发）。

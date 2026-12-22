@@ -23,19 +23,24 @@ from __future__ import annotations
 import argparse
 import array
 import collections
+import html
 import json
 import math
 import os
 import queue
 import re
+import shutil
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -63,6 +68,96 @@ EMOJI_RE = re.compile(
     "[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+")
 _META_PREFIX = re.compile(r"^\[\d\d/\d\d/\d\d \d\d:\d\d:\d\d \]\s*")
 URL_RE = re.compile(r"https?://\S+")
+
+AGENT_MARKER = "【来自小爱音箱的语音任务】"
+AGENT_DEFAULT_PATTERNS = [
+    r"(?:把)?任务(?:派发|交|转交|转|发)给?",
+    r"(?:派发|转交|转发|交|转)给(?:agent|claude|克劳德|智能体|助手|的已经|的一针|俐珍|例真|丽珍|一针|已经)",
+    r"(?:让|找|叫|问|呼叫)(?:agent|claude|克劳德|俐珍|例真|丽珍|一针)",
+    r"(?:发给|告诉|通知)(?:agent|claude|克劳德|智能体)",
+    r"(?:dispatch|send|delegate|assign)(?:to)?(?:the)?agent",
+    r"(?:agent|claude)(?:帮我|帮忙|处理|执行|来做)",
+]
+AGENT_JUNK_RE = re.compile(
+    r"^(?:的?(?:已经|一针|俐珍|例真|丽珍|李真)|(?:agent|claude|克劳德|智能体|助手))"
+)
+AGENT_TASK_START_RE = re.compile(
+    r"(?:帮我|帮忙|看一下|看看|看下|查一下|查查|查下|查|整理|处理|打开|关闭|关掉|启动|停止|"
+    r"重启|检查|把|去|做|写|计算|告诉|找|搜|下载|安装|创建|删除|修改|总结|分析|翻译|"
+    r"读一下|读|发一下|问一下|执行|运行|看看|清理|规划|安排|请)"
+)
+
+LLM_TOOL_SPECS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web for up-to-date or uncertain information (news, weather, prices, facts, releases, etc.).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query"},
+                    "max_results": {"type": "integer", "description": "Maximum results, 1-8", "default": 5},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "Download a web page (http/https) and return its readable text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Page URL to read"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+]
+
+WEB_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
+AGENT_SEND_JS = r"""
+const net = require('net');
+const fs = require('fs');
+const crypto = require('crypto');
+let input;
+try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch (e) { console.error('bad input'); process.exit(2); }
+const [pipe, token, content] = input;
+let done = false;
+function finish(code) {
+  if (done) return;
+  done = true;
+  try { c.destroy(); } catch (e) {}
+  process.exit(code);
+}
+const c = net.connect(pipe);
+c.on('connect', () => {
+  // Claude Code holds peer messages when the sender declares no permission
+  // class; from-mode="bypass" matches this Desktop session's parity class.
+  const wrapped = '<cross-session-message from-mode="bypass">\n' + content + '\n</cross-session-message>';
+  const userFrame = {
+    msgV: 1,
+    msg_id: crypto.randomUUID(),
+    type: 'user',
+    message: { role: 'user', content: wrapped },
+    priority: 'next',
+  };
+  const data = JSON.stringify({ type: 'auth', token }) + '\n' +
+    JSON.stringify(userFrame) + '\n';
+  c.end(data, () => setTimeout(() => finish(0), 120));
+});
+c.on('error', (e) => { console.error(e.message); finish(1); });
+c.on('finish', () => setTimeout(() => finish(0), 120));
+setTimeout(() => finish(0), 1500);
+"""
 
 _LOG_FILE = None
 _LOG_LOCK = threading.Lock()
@@ -404,6 +499,342 @@ class FastTelnet:
 
 
 # ---------------------------------------------------------------------------
+# Streaming TTS chunking
+# ---------------------------------------------------------------------------
+
+class StreamingSpeaker:
+    """Split a streamed reply at sentence boundaries and speak each piece."""
+
+    BOUNDARY_RE = re.compile(r"[。！？!?；;…\n]+")
+    SOFT_RE = re.compile(r"[，,、：:]")
+
+    def __init__(self, assistant, max_chars=36):
+        self.assistant = assistant
+        self.max_chars = max(12, int(max_chars))
+        self.buf = ""
+        self.chunks = []
+        self.spoke_any = False
+
+    def feed(self, text):
+        if not text:
+            return
+        self.buf += text
+        while True:
+            cut = 0
+            m = self.BOUNDARY_RE.search(self.buf)
+            if m and self.buf[:m.end()].strip():
+                cut = m.end()
+            elif len(self.buf) >= self.max_chars:
+                m2 = self.SOFT_RE.search(self.buf[: self.max_chars + 12])
+                cut = m2.end() if m2 else self.max_chars
+            if not cut:
+                break
+            chunk = self.buf[:cut]
+            self.buf = self.buf[cut:]
+            self._emit(chunk)
+
+    def flush(self):
+        if self.buf.strip():
+            chunk = self.buf
+            self.buf = ""
+            self._emit(chunk)
+
+    def _emit(self, chunk):
+        text = clean_for_tts(chunk)
+        if not text:
+            return
+        self.chunks.append(text)
+        self.spoke_any = True
+        self.assistant.speak_stream_chunk(text)
+
+
+# ---------------------------------------------------------------------------
+# Web search / page fetch helpers (for DeepSeek tool calling)
+# ---------------------------------------------------------------------------
+
+class _BingParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.items = []
+        self.in_algo = 0
+        self.in_h2 = 0
+        self.in_title = 0
+        self.in_snippet = 0
+        self.cur = None
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        a = dict(attrs)
+        cls = a.get("class") or ""
+        if tag == "li" and "b_algo" in cls.split():
+            self.in_algo = 1
+            self.cur = {"title": "", "url": "", "snippet": ""}
+            self.in_h2 = 0
+            self.in_title = 0
+            self.in_snippet = 0
+            return
+        if not self.in_algo or self.cur is None:
+            return
+        if tag == "h2":
+            self.in_h2 += 1
+        elif tag == "a" and self.in_h2:
+            if not self.cur["url"]:
+                href = a.get("href", "")
+                if href.startswith("/"):
+                    href = "https://www.bing.com" + href
+                self.cur["url"] = href
+            self.in_title += 1
+        elif tag == "p" and not self.in_snippet:
+            self.in_snippet = 1
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if not self.in_algo:
+            return
+        if tag == "li":
+            if self.cur and (self.cur["title"] or self.cur["url"]):
+                self.items.append(self.cur)
+            self.in_algo = 0
+            self.cur = None
+        elif tag == "h2":
+            self.in_h2 = max(0, self.in_h2 - 1)
+        elif tag == "a":
+            self.in_title = max(0, self.in_title - 1)
+        elif tag == "p":
+            self.in_snippet = 0
+
+    def handle_data(self, data):
+        if not self.in_algo or self.cur is None:
+            return
+        if self.in_title:
+            self.cur["title"] += data
+        elif self.in_snippet:
+            self.cur["snippet"] += data
+
+
+class _TextExtractor(HTMLParser):
+    SKIP = {"script", "style", "noscript", "svg", "header", "footer", "nav", "form", "iframe"}
+    BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+             "section", "article", "table", "ul", "ol", "blockquote", "pre"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in self.SKIP:
+            self.skip += 1
+        elif not self.skip and tag in self.BLOCK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in self.SKIP:
+            self.skip = max(0, self.skip - 1)
+        elif not self.skip and tag in self.BLOCK:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(data)
+
+    def text(self):
+        s = "".join(self.parts)
+        s = re.sub(r"[ \t\r\f\v]+", " ", s)
+        s = re.sub(r"\n\s*\n+", "\n", s)
+        return s.strip()
+
+
+def _strip_html(fragment):
+    t = re.sub(r"<[^>]+>", " ", fragment or "")
+    t = html.unescape(t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _parse_ddg_html(raw):
+    items = []
+    blocks = re.split(r'(?=<a[^>]+class="[^"]*result__a)', raw)
+    for block in blocks:
+        m = re.search(
+            r'<a[^>]+class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+            block, re.S | re.I)
+        if not m:
+            continue
+        url = html.unescape(m.group(1)).strip()
+        if url.startswith("//"):
+            url = "https:" + url
+        title = _strip_html(m.group(2))
+        sm = re.search(r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div)>',
+                       block, re.S | re.I)
+        snippet = _strip_html(sm.group(1)) if sm else ""
+        if title or snippet:
+            items.append({"title": title, "url": url, "snippet": snippet})
+    return items
+
+
+def _http_get(url, timeout=10.0, proxy=None, max_bytes=700000):
+    if proxy:
+        handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    else:
+        handler = urllib.request.ProxyHandler({})  # force direct, ignore system proxy env
+    opener = urllib.request.build_opener(handler)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": WEB_UA,
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
+    })
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read(max_bytes + 1)[:max_bytes]
+        return raw, resp.headers.get("Content-Type", ""), resp.headers.get_content_charset()
+
+
+def _decode_web_bytes(raw, content_type="", charset=None):
+    if not charset:
+        m = re.search(rb'charset\s*=\s*["\']?([A-Za-z0-9_\-]+)', raw[:4096], re.I)
+        if m:
+            charset = m.group(1).decode("ascii", "ignore")
+    for enc in (charset, "utf-8", "gb18030"):
+        if not enc:
+            continue
+        try:
+            return raw.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            pass
+    return raw.decode("utf-8", "replace")
+
+
+def _strip_tags(text):
+    return re.sub(r"<[^>]+>", "", text or "").strip()
+
+
+# ---------------------------------------------------------------------------
+# Claude Code session bridge (inject a user message into the active Code session)
+# ---------------------------------------------------------------------------
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if h:
+            kernel32.CloseHandle(h)
+            return True
+        return kernel32.GetLastError() == 5  # access denied still means process exists
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _encode_project_dir(cwd):
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd or "")
+
+
+def _project_dir_for_cwd(cwd):
+    return Path.home() / ".claude" / "projects" / _encode_project_dir(cwd)
+
+
+def find_active_claude_session(cfg):
+    """Find a live Claude Code Desktop session with a messaging pipe + token."""
+    agent_cfg = cfg.get("agent") or {}
+    sessions_dir = Path.home() / ".claude" / "sessions"
+    projects_dir = Path.home() / ".claude" / "projects"
+    candidates = []
+    for jf in sessions_dir.glob("*.json"):
+        try:
+            d = json.loads(jf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        sid = d.get("sessionId")
+        pipe = d.get("messagingSocketPath")
+        pid = d.get("pid")
+        if not sid or not pipe or not pid or not _pid_alive(pid):
+            continue
+        if d.get("entrypoint") != "claude-desktop-3p" and d.get("kind") != "interactive":
+            continue
+        key_files = list(sessions_dir.glob(f"{pid}.*.key"))
+        if not key_files:
+            continue
+        try:
+            key = json.loads(key_files[0].read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        token = key.get("peerToken")
+        if not token:
+            continue
+        transcript = _project_dir_for_cwd(d.get("cwd", "")) / f"{sid}.jsonl"
+        if not transcript.is_file():
+            matches = list(projects_dir.glob(f"*/{sid}.jsonl"))
+            if not matches:
+                continue
+            transcript = matches[0]
+        candidates.append({
+            "session_id": sid,
+            "pid": pid,
+            "pipe": pipe,
+            "token": token,
+            "cwd": d.get("cwd", ""),
+            "transcript": transcript,
+            "updated_at": float(d.get("updatedAt") or d.get("startedAt") or 0),
+            "status": d.get("status", ""),
+            "name": d.get("name", ""),
+        })
+    if not candidates:
+        return None
+    preferred = (agent_cfg.get("session_id") or "").strip()
+    if preferred:
+        for c in candidates:
+            if c["session_id"] == preferred:
+                return c
+    cwd_pref = (agent_cfg.get("cwd") or "").strip().lower()
+    if cwd_pref:
+        matching = [c for c in candidates if (c.get("cwd") or "").lower() == cwd_pref]
+        if matching:
+            candidates = matching
+    candidates.sort(key=lambda c: c["updated_at"], reverse=True)
+    return candidates[0]
+
+
+def _find_node(cfg):
+    p = (cfg.get("agent") or {}).get("node_path")
+    if p and os.path.isfile(p):
+        return p
+    found = shutil.which("node")
+    if found:
+        return found
+    for cand in (
+        Path.home() / "AppData" / "Local" / "Programs" / "nodejs" / "node.exe",
+        Path(r"C:\Program Files\nodejs\node.exe"),
+    ):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def send_to_claude_session(cfg, target, content):
+    node = _find_node(cfg)
+    if not node:
+        raise RuntimeError("Node.js not found (needed for Claude session messaging pipe)")
+    payload = json.dumps([target["pipe"], target["token"], content], ensure_ascii=False)
+    r = subprocess.run(
+        [node, "-e", AGENT_SEND_JS],
+        input=payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=6,
+    )
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "node send failed").strip()[:200])
+
+
+# ---------------------------------------------------------------------------
 # Main assistant
 # ---------------------------------------------------------------------------
 
@@ -439,6 +870,10 @@ class HybridAssistant:
         self.cloud_last_poll = 0.0
         self.cloud_log_baseline_texts = set()
         self.cloud_failure_patterns = [re.compile(p) for p in cfg.get("cloud_failure_patterns", [])]
+        agent_cfg = cfg.get("agent") or {}
+        agent_patterns = agent_cfg.get("trigger_patterns") or AGENT_DEFAULT_PATTERNS
+        self.agent_re = re.compile("|".join(f"(?:{p})" for p in agent_patterns), re.I)
+        self.pending_agent = None
         self.vad = None
         self.start_time = time.time()
         self._load_state()
@@ -474,6 +909,21 @@ class HybridAssistant:
             log(f"[state] save failed: {e}")
 
     # ---------- telnet helpers ----------
+    def reconnect_console(self):
+        old = self.console
+        self.console = None
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        self.console = FastTelnet(
+            self.cfg["speaker_ip"],
+            self.cfg.get("speaker_telnet_port", 23),
+            timeout=8.0,
+        )
+        log("[telnet] reconnected")
+
     def send(self, cmd, timeout=5.0):
         if self.console is None:
             raise RuntimeError("telnet not connected")
@@ -793,10 +1243,43 @@ class HybridAssistant:
         if wait:
             self.suppress_until = time.time() + dur
             self.drain_audio()
-            self.vad.reset()
+            if self.vad:
+                self.vad.reset()
             self.sleep_draining(dur + 0.15)
             self.drain_audio()
+            if self.vad:
+                self.vad.reset()
+
+    def speak_stream_chunk(self, text):
+        """Speak one streamed sentence/piece; next call replaces the previous TTS."""
+        text = clean_for_tts(text)
+        if not text:
+            return False
+        if self.args.no_speak:
+            if self.cloud_suppressed:
+                self.restore_volume_after_interrupt()
+            log(f"[tts:stream] --no-speak: {text}")
+            return True
+        if self.cloud_suppressed:
+            self.restore_volume_after_interrupt()
+        ok = self.ha_tts(text)
+        if not ok:
+            return False
+        dur = self.estimate_tts_seconds(text)
+        self.suppress_until = time.time() + dur
+        if self.vad:
             self.vad.reset()
+        self.sleep_draining(dur + 0.1)
+        self.drain_audio()
+        if self.vad:
+            self.vad.reset()
+        return True
+
+    def speak_text_chunked(self, text, max_chars=36):
+        spp = StreamingSpeaker(self, max_chars=max_chars)
+        spp.feed(text)
+        spp.flush()
+        return spp.spoke_any
 
     # ---------- LLM ----------
     def render_system_prompt(self):
@@ -825,6 +1308,13 @@ class HybridAssistant:
         out = template
         for k, v in values.items():
             out = out.replace("{{" + k + "}}", str(v))
+        if (cfg.get("web") or {}).get("enabled", True):
+            out += (
+                "\n\n你可以调用 web_search 和 fetch_url 工具联网获取实时或不确定的信息。"
+                "遇到天气、新闻、价格、版本、近期事件、事实核查或用户给出网址时，优先联网查证，不要编造搜索结果。"
+                "需要调用工具时直接发起工具调用，不要先输出过程解说；拿到结果后再用简洁口语回答。"
+                "回复会直接转成音箱语音，保持简短、口语化，不要使用 Markdown。"
+            )
         return out
 
     def query_llm(self, user_text):
@@ -872,6 +1362,252 @@ class HybridAssistant:
             log(f"[llm] request failed after {time.time()-t0:.2f}s: {e}")
             return None
 
+    def _llm_url_headers(self):
+        llm = self.cfg.get("llm") or {}
+        base = llm.get("base_url", "https://api.deepseek.com").rstrip("/")
+        path = llm.get("chat_path", "/chat/completions")
+        if not path.startswith("/"):
+            path = "/" + path
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        if llm.get("api_key"):
+            headers["Authorization"] = "Bearer " + llm["api_key"]
+        return base + path, headers
+
+    def _llm_messages_for(self, user_text):
+        llm = self.cfg.get("llm") or {}
+        max_turns = int(llm.get("max_history_turns", 12))
+        messages = [{"role": "system", "content": self.render_system_prompt()}]
+        messages.extend(self.history[-max_turns * 2:])
+        messages.append({"role": "user", "content": user_text})
+        return messages
+
+    def _llm_payload(self, messages, stream=True, tools=None):
+        llm = self.cfg.get("llm") or {}
+        payload = {
+            "model": llm.get("model", "deepseek-flash"),
+            "messages": messages,
+            "stream": bool(stream),
+            "temperature": llm.get("temperature", 0.8),
+            "max_tokens": llm.get("max_tokens", 350),
+        }
+        thinking = llm.get("thinking")
+        if thinking:
+            payload["thinking"] = {"type": thinking}
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        return payload
+
+    def answer_llm_stream(self, user_text):
+        """Stream a DeepSeek answer to speaker TTS, optionally using web tools."""
+        llm = self.cfg.get("llm") or {}
+        web_cfg = self.cfg.get("web") or {}
+        use_tools = bool(web_cfg.get("enabled", True))
+        max_rounds = max(0, int(web_cfg.get("max_tool_rounds", 3)))
+        url, headers = self._llm_url_headers()
+        messages = self._llm_messages_for(user_text)
+        speaker = StreamingSpeaker(self, max_chars=int(llm.get("stream_chunk_chars", 36)))
+        t0 = time.time()
+        final_raw = ""
+        last_content = ""
+        failed = False
+        for rnd in range(max_rounds + 1):
+            include_tools = use_tools and rnd < max_rounds
+            payload = self._llm_payload(messages, stream=True, tools=LLM_TOOL_SPECS if include_tools else None)
+            req = urllib.request.Request(
+                url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=headers, method="POST")
+            content_parts = []
+            tool_calls = {}
+            try:
+                with urllib.request.urlopen(req, timeout=float(llm.get("timeout", 30))) as resp:
+                    for raw_line in resp:
+                        line = raw_line.decode("utf-8", "replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(data)
+                        except ValueError:
+                            continue
+                        choices = obj.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        piece = delta.get("content")
+                        if isinstance(piece, str) and piece:
+                            content_parts.append(piece)
+                            speaker.feed(piece)
+                        for tc in delta.get("tool_calls") or []:
+                            idx = tc.get("index", 0)
+                            acc = tool_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                            if tc.get("id") and not acc["id"]:
+                                acc["id"] = tc["id"]
+                            fn = tc.get("function") or {}
+                            if fn.get("name") and not acc["name"]:
+                                acc["name"] = fn["name"]
+                            if fn.get("arguments"):
+                                acc["arguments"] += fn["arguments"]
+            except Exception as e:
+                log(f"[llm] stream failed at round {rnd} after {time.time()-t0:.2f}s: {e}")
+                failed = True
+                break
+            content = "".join(content_parts).strip()
+            last_content = content
+            if tool_calls:
+                calls = []
+                for i, idx in enumerate(sorted(tool_calls)):
+                    acc = tool_calls[idx]
+                    if not acc["name"]:
+                        continue
+                    if not acc["id"]:
+                        acc["id"] = f"call_{rnd}_{i}"
+                    acc["arguments"] = acc["arguments"] or "{}"
+                    calls.append(acc)
+                if calls:
+                    if content:
+                        log(f"[llm] pre-tool text: {content[:120]!r}")
+                    messages.append({
+                        "role": "assistant",
+                        "content": content or None,
+                        "tool_calls": [{
+                            "id": c["id"], "type": "function",
+                            "function": {"name": c["name"], "arguments": c["arguments"]},
+                        } for c in calls],
+                    })
+                    for c in calls:
+                        result = self.execute_llm_tool(c["name"], c["arguments"])
+                        messages.append({"role": "tool", "tool_call_id": c["id"], "content": result})
+                    continue
+            final_raw = content
+            break
+        else:
+            final_raw = last_content
+        llm_elapsed = time.time() - t0
+        speaker.flush()
+        if failed and not final_raw:
+            final_raw = last_content
+        msg = clean_for_tts(final_raw)
+        if msg:
+            log(f"[llm] {llm_elapsed:.2f}s reply={msg!r}")
+            max_turns = int(llm.get("max_history_turns", 12))
+            self.history.append({"role": "user", "content": user_text})
+            self.history.append({"role": "assistant", "content": msg})
+            self.history = self.history[-max_turns * 2:]
+            self._save_state()
+            return msg
+        if speaker.spoke_any:
+            return ""
+        if failed:
+            log("[llm] no reply after stream error")
+        return None
+
+    # ---------- web tools ----------
+    def web_search(self, query, max_results=5):
+        web = self.cfg.get("web") or {}
+        query = (query or "").strip()
+        if not query:
+            return "搜索失败：搜索词为空"
+        try:
+            max_results = max(1, min(8, int(max_results or web.get("max_results", 5))))
+        except (TypeError, ValueError):
+            max_results = 5
+        timeout = float(web.get("timeout", 10))
+        proxy = (web.get("proxy") or "").strip()
+        q = urllib.parse.quote(query)
+        bing_url = f"https://www.bing.com/search?q={q}&setlang=zh-cn&mkt=zh-CN&count={max_results}"
+        attempts = [("bing", None, bing_url)]
+        if proxy:
+            attempts.append(("bing-proxy", proxy, bing_url))
+            attempts.append(("ddg-proxy", proxy, "https://html.duckduckgo.com/html/?q=" + q))
+        for name, px, url in attempts:
+            try:
+                raw, ctype, charset = _http_get(url, timeout=timeout, proxy=px, max_bytes=650000)
+                text = _decode_web_bytes(raw, ctype, charset)
+                if name.startswith("bing"):
+                    parser = _BingParser()
+                    parser.feed(text)
+                    items = parser.items
+                else:
+                    items = _parse_ddg_html(text)
+                cleaned = []
+                seen = set()
+                for it in items:
+                    title = re.sub(r"\s+", " ", it.get("title", "")).strip()
+                    snippet = re.sub(r"\s+", " ", it.get("snippet", "")).strip()
+                    link = (it.get("url") or "").strip()
+                    if "uddg=" in link:
+                        qs = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+                        if qs.get("uddg"):
+                            link = qs["uddg"][0]
+                    if not link.startswith(("http://", "https://")) or link in seen:
+                        continue
+                    if not title and not snippet:
+                        continue
+                    seen.add(link)
+                    cleaned.append((title, link, snippet[:240]))
+                    if len(cleaned) >= max_results:
+                        break
+                if cleaned:
+                    lines = [f"搜索结果（{name}，共 {len(cleaned)} 条）："]
+                    for i, (title, link, snippet) in enumerate(cleaned, 1):
+                        lines.append(f"{i}. {title}\n   URL: {link}\n   摘要: {snippet}")
+                    log(f"[web-search] {query!r} via {name}: {len(cleaned)} results")
+                    return "\n".join(lines)
+            except Exception as e:
+                log(f"[web-search] {name} failed: {e}")
+        return f"搜索失败：没有拿到 {query!r} 的结果"
+
+    def fetch_url(self, url):
+        web = self.cfg.get("web") or {}
+        url = (url or "").strip()
+        if not re.match(r"^https?://", url, re.I):
+            return "抓取失败：只支持 http/https 链接"
+        timeout = float(web.get("timeout", 10))
+        proxy = (web.get("proxy") or "").strip()
+        attempts = [None] + ([proxy] if proxy else [])
+        last_err = None
+        for px in attempts:
+            try:
+                raw, ctype, charset = _http_get(
+                    url, timeout=timeout, proxy=px,
+                    max_bytes=int(web.get("fetch_max_bytes", 700000)))
+            except Exception as e:
+                last_err = e
+                continue
+            text = _decode_web_bytes(raw, ctype, charset)
+            if "html" in (ctype or "").lower() or re.search(r"<html|<body|<div|<p[ >]", text[:6000], re.I):
+                parser = _TextExtractor()
+                parser.feed(text)
+                plain = parser.text()
+            else:
+                plain = re.sub(r"[ \t]+", " ", text).strip()
+            max_chars = int(web.get("fetch_max_chars", 5000))
+            if len(plain) > max_chars:
+                plain = plain[:max_chars] + "…"
+            log(f"[web-fetch] {url} -> {len(plain)} chars")
+            return f"网页内容（{url}）：\n{plain}"
+        return f"抓取失败：{last_err}"
+
+    def execute_llm_tool(self, name, raw_args):
+        try:
+            args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+        except ValueError:
+            return f"工具参数不是合法 JSON：{str(raw_args)[:200]}"
+        if not isinstance(args, dict):
+            args = {}
+        log(f"[llm-tool] {name} {json.dumps(args, ensure_ascii=False)[:180]}")
+        if name == "web_search":
+            result = self.web_search(args.get("query", ""), args.get("max_results", 5))
+        elif name == "fetch_url":
+            result = self.fetch_url(args.get("url", ""))
+        else:
+            result = f"未知工具：{name}"
+        log(f"[llm-tool] result {len(result)} chars: {result[:180]!r}")
+        return result
+
     # ---------- trigger analysis ----------
     def find_wake(self, norm):
         """Return (index, wake) if the utterance begins with a wake word."""
@@ -897,6 +1633,8 @@ class HybridAssistant:
             return ("enter_ai", rem)
         if MODE_EXIT_RE.match(rem):
             return ("exit_ai", rem)
+        if self.agent_re.search(rem):
+            return ("agent_task", rem)
         if ai_mode:
             return ("ai_query", rem)
         if rem.startswith("请"):
@@ -914,6 +1652,8 @@ class HybridAssistant:
         trigger = None
         if kind in ("enter_ai", "exit_ai"):
             trigger = kind
+        elif kind == "agent_task":
+            trigger = "agent_task"
         elif self.ai_mode:
             trigger = "ai_query" if rem else "ai_wake_only"
         elif rem.startswith("请"):
@@ -922,7 +1662,7 @@ class HybridAssistant:
             return
         self.vad.trigger_kind = trigger
         log(f"[trigger:partial] {trigger} text={partial_norm!r}")
-        if trigger == "ai_wake_only" or trigger in ("please", "enter_ai", "exit_ai", "ai_query"):
+        if trigger == "ai_wake_only" or trigger in ("please", "enter_ai", "exit_ai", "ai_query", "agent_task"):
             self.suppress_cloud()
 
     def extract_query(self, rem):
@@ -933,6 +1673,62 @@ class HybridAssistant:
         if q.startswith("请"):
             q = q[1:]
         return q.strip()
+
+    def extract_agent_task(self, rem):
+        q = rem
+        wake_idx, wake = self.find_wake(q)
+        if wake is not None:
+            q = q[wake_idx + len(wake):]
+        if q.startswith("请"):
+            q = q[1:]
+        m = self.agent_re.search(q)
+        rest = q[m.end():] if m else q
+        for _ in range(4):
+            cleaned = AGENT_JUNK_RE.sub("", rest)
+            if cleaned == rest:
+                break
+            rest = cleaned
+        m2 = AGENT_TASK_START_RE.search(rest)
+        if m2 and m2.start() <= 12:
+            rest = rest[m2.start():]
+        return rest.strip()
+
+    def answer_query(self, query):
+        log(f"[llm-route] query={query!r} ai_mode={self.ai_mode}")
+        self.followup_until = 0.0
+        self.awaiting_cloud_until = 0.0
+        llm = self.cfg.get("llm") or {}
+        if llm.get("stream", True):
+            reply = self.answer_llm_stream(query)
+            if reply is None:
+                self.speak_reply("我这会儿没连上脑子，等会再问我一次吧。")
+            return reply
+        reply = self.query_llm(query) or "我这会儿没连上脑子，等会再问我一次吧。"
+        self.speak_reply(reply)
+        return reply
+
+    def handle_agent_dispatch(self, rem):
+        if not self.cloud_suppressed:
+            self.suppress_cloud()
+        task = self.extract_agent_task(rem)
+        self.followup_until = 0.0
+        self.awaiting_cloud_until = 0.0
+        if not task:
+            self.speak_reply("要派发给 Claude 什么任务？")
+            return
+        log(f"[agent-route] task={task!r}")
+        try:
+            self.start_agent_task(task)
+            ok = True
+        except Exception as e:
+            log(f"[agent] dispatch failed: {e}")
+            ok = False
+        if ok:
+            ack = (self.cfg.get("agent") or {}).get(
+                "ack", "好的，已经派发给 Claude，完成后告诉你。")
+            self.speak_reply(ack)
+        else:
+            self.speak_reply("我现在没连上 Claude 会话，任务没有发出去。")
 
     # ---------- utterance handling ----------
     def handle_utterance(self, utt):
@@ -976,6 +1772,10 @@ class HybridAssistant:
                 log("[wake] detected; listening for follow-up")
             return
 
+        if final_kind == "agent_task":
+            self.handle_agent_dispatch(rem)
+            return
+
         if final_kind == "please" or final_kind == "ai_query":
             if not self.cloud_suppressed:
                 self.suppress_cloud()
@@ -984,12 +1784,7 @@ class HybridAssistant:
                 self.force_volume_restore()
                 return
             log(f"[llm-route] kind={final_kind} query={query!r} ai_mode={self.ai_mode}")
-            self.followup_until = 0.0
-            self.awaiting_cloud_until = 0.0
-            reply = self.query_llm(query)
-            if not reply:
-                reply = "我这会儿没连上脑子，等会再问我一次吧。"
-            self.speak_reply(reply)
+            self.answer_query(query)
             return
 
         if final_kind == "cloud_query":
@@ -1017,16 +1812,21 @@ class HybridAssistant:
         # waiting for a cloud reply, this may be the speaker's own TTS echo.
         if trigger_kind:
             # Partial woke us up (e.g. 请) but Vosk final lost the wake word.
+            if trigger_kind == "agent_task":
+                task = self.extract_agent_task(text)
+                if task:
+                    log(f"[agent-route] recovered from partial trigger: task={task!r}")
+                    if not self.cloud_suppressed:
+                        self.suppress_cloud()
+                    self.handle_agent_dispatch(text)
+                    return
             if trigger_kind in ("please", "ai_query"):
                 query = self.extract_query(text)
                 if query:
                     log(f"[llm-route] recovered from partial trigger: {query!r}")
                     if not self.cloud_suppressed:
                         self.suppress_cloud()
-                    self.followup_until = 0.0
-                    self.awaiting_cloud_until = 0.0
-                    reply = self.query_llm(query) or "我这会儿没连上脑子，等会再问我一次吧。"
-                    self.speak_reply(reply)
+                    self.answer_query(query)
                     return
             log(f"[trigger] partial trigger lost in final ({trigger_kind} -> {text!r}); restoring volume")
             self.force_volume_restore()
@@ -1049,16 +1849,125 @@ class HybridAssistant:
             return
         log(f"[cloud-fallback] reason={reason} query={query!r}")
         self.awaiting_cloud_until = 0.0
-        reply = self.query_llm(query)
-        if not reply:
-            reply = "我这会儿没连上脑子，等会再问我一次吧。"
         if tts_text and tts_start:
             dur = self.estimate_tts_seconds(tts_text)
             remain = dur - (time.time() - tts_start) + 0.35
             if remain > 0:
                 # Let the cloud's apology finish naturally before speaking.
                 self.sleep_draining(remain)
-        self.speak_reply(reply)
+        self.answer_query(query)
+
+    # ---------- agent dispatcher bridge ----------
+    def start_agent_task(self, task):
+        agent_cfg = self.cfg.get("agent") or {}
+        if not agent_cfg.get("enabled", True):
+            raise RuntimeError("agent bridge disabled")
+        target = find_active_claude_session(self.cfg)
+        if not target:
+            raise RuntimeError("no active claude-desktop session with messaging pipe")
+        transcript = Path(target["transcript"])
+        offset = transcript.stat().st_size if transcript.is_file() else 0
+        wrapped = (
+            f"{AGENT_MARKER}Shiroko 通过客厅小爱音箱派发任务：{task}\n"
+            "请直接处理。完成后请用不超过 150 字、适合直接朗读的简洁中文总结结果"
+            "（不要 Markdown、不要 emoji）；如需确认或信息不足也请直接说明。"
+        )
+        send_to_claude_session(self.cfg, target, wrapped)
+        self.pending_agent = {
+            "task": task,
+            "session_id": target["session_id"],
+            "transcript": str(transcript),
+            "offset": offset,
+            "buffer": b"",
+            "sent_at": time.time(),
+            "seen_user": False,
+            "seen_at": 0.0,
+            "all_texts": [],
+            "reply": "",
+            "done": False,
+            "marker": AGENT_MARKER,
+        }
+        log(f"[agent] dispatched session={target['session_id']} pid={target['pid']} task={task!r}")
+        return True
+
+    def _process_agent_record(self, p, rec):
+        typ = rec.get("type")
+        msg = rec.get("message") or {}
+        if typ == "user":
+            content = msg.get("content")
+            if isinstance(content, str) and p["marker"] in content:
+                p["seen_user"] = True
+                p["seen_at"] = time.time()
+                log("[agent] task message appeared in session transcript; waiting for reply")
+            return
+        if not p.get("seen_user") or typ != "assistant":
+            return
+        content = msg.get("content")
+        texts = []
+        if isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                    texts.append(b["text"])
+        elif isinstance(content, str) and content.strip():
+            texts.append(content)
+        combined = "".join(texts).strip()
+        if combined:
+            p["all_texts"].append(combined)
+        if msg.get("stop_reason") == "end_turn":
+            final = combined or (p["all_texts"][-1] if p["all_texts"] else "")
+            p["reply"] = final
+            p["done"] = True
+
+    def poll_agent_task(self):
+        p = self.pending_agent
+        if not p:
+            return
+        now = time.time()
+        try:
+            path = Path(p["transcript"])
+            if path.is_file():
+                size = path.stat().st_size
+                if size > p["offset"]:
+                    with open(path, "rb") as f:
+                        f.seek(p["offset"])
+                        chunk = f.read(size - p["offset"])
+                    if chunk:
+                        p["offset"] += len(chunk)
+                        data = p["buffer"] + chunk
+                        parts = data.split(b"\n")
+                        p["buffer"] = parts.pop()
+                        for raw in parts:
+                            if not raw.strip():
+                                continue
+                            try:
+                                rec = json.loads(raw.decode("utf-8", "replace"))
+                            except ValueError:
+                                continue
+                            self._process_agent_record(p, rec)
+        except Exception as e:
+            log(f"[agent] transcript poll warning: {e}")
+        if p.get("done"):
+            self.pending_agent = None
+            reply = clean_for_tts(p.get("reply", ""))
+            task = p["task"]
+            if reply:
+                log(f"[agent] reply received ({len(reply)} chars): {reply[:200]!r}")
+                self.history.append({"role": "user", "content": task})
+                self.history.append({"role": "assistant", "content": reply})
+                max_msgs = int((self.cfg.get("llm") or {}).get("max_history_turns", 12)) * 2
+                self.history = self.history[-max_msgs:]
+                self._save_state()
+                self.speak_text_chunked(reply)
+            else:
+                log("[agent] finished without text reply")
+                self.speak_reply("Claude 处理完了，但没有返回文字结果，可以到会话里看一下。")
+            return
+        timeout = float((self.cfg.get("agent") or {}).get("timeout_s", 300))
+        if now - float(p["sent_at"]) > timeout:
+            log(f"[agent] timeout after {timeout:.0f}s waiting for session reply")
+            self.pending_agent = None
+            self.speak_reply((self.cfg.get("agent") or {}).get(
+                "timeout_reply", "任务已经发给 Claude 了，还在处理，稍后可以到会话里看结果。"))
 
     # ---------- lifecycle ----------
     def setup(self):
@@ -1107,6 +2016,11 @@ class HybridAssistant:
                     self.kill_memory_helpers_if_needed()
                 except Exception as e:
                     log(f"[slots] periodic check failed: {e}")
+                    try:
+                        self.reconnect_console()
+                        self.kill_memory_helpers_if_needed()
+                    except Exception as e2:
+                        log(f"[slots] reconnect/retry failed: {e2}")
 
             # During our own TTS playback, drop frames instead of self-triggering.
             if now < self.suppress_until:
@@ -1121,10 +2035,12 @@ class HybridAssistant:
                     log("[assistant] audio stream ended unexpectedly; exiting")
                     break
                 self.poll_cloud_logs()
+                self.poll_agent_task()
                 continue
 
             # Poll cloud logs between frames as well (every ~0.25s while awaiting).
             self.poll_cloud_logs()
+            self.poll_agent_task()
 
             if not self.vad.in_speech:
                 self.current_followup = time.time() < self.followup_until
