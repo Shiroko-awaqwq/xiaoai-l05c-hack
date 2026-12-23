@@ -10,7 +10,8 @@ Subset of NSH features that work over telnet:
     ps, kill, echo, cat, ls, set, getprop, setprop, reboot, source, ...
   - Built-in *apps* (hello, uorb_wifi_recorder, wifi_recorder, ...) and
     background jobs (`&`, which calls pthread_create) need a free task slot.
-    The firmware has only 128 task slots; see docs/no-serial-telnet-and-task-slots.md.
+    Stock firmware has 128 task slots; this project's task256 patch raises the
+    limit to 256 (see docs/task-slots-and-builtin-apps.md).
 
 Examples:
   python l05c_telnet.py 192.168.1.50 "ps"
@@ -23,7 +24,7 @@ import socket
 import sys
 import time
 
-MAX_TASKS = 128
+MAX_TASKS = 256  # patched firmware (task256); stock L05C is 128
 
 
 class TelnetConsole:

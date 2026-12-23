@@ -10,8 +10,9 @@ Control transports:
   --transport telnet  (default; pure WiFi, no serial cable required)
   --transport serial  (CH340 UART fallback, e.g. COM5)
 
-Important L05C quirk: the firmware has only 128 task slots and ~124 are used by
-permanent system/service threads.  When the table is full, NSH built-ins fail
+Important L05C quirk: stock firmware has only 128 task slots and ~124 are used by
+permanent system/service threads; this project's task256 patch raises the limit
+to 256.  When the table is full, NSH built-ins fail
 with "pthread_create failed: 16" (EBUSY) or "command not found".  This script
 checks task-slot usage over the shell and frees slots by stopping Xiaomi's
 statistics reporter (mico_statpoint / sp_nxreq / statpoint) and, if needed,
@@ -35,6 +36,8 @@ try:
     import serial
 except ImportError:
     serial = None
+
+MAX_TASKS = 256  # patched firmware (task256); stock L05C is 128
 
 
 class Listener(threading.Thread):
@@ -349,7 +352,7 @@ def main():
         def kill_task(p):
             console.send(f"kill -9 {p}", wait=0.25, expect_prompt=True)
 
-        # The firmware only has 128 task slots and ~124 are permanent BES/services threads.
+        # Patched task table has 256 slots; ~123 are permanent BES/services threads.
         # Builtin apps and pthreads need free slots, so reclaim a few from non-essential tasks.
         # Shortly after a reboot the boot services are still spawning; wait until the count settles.
         prev_used = -1
@@ -361,7 +364,7 @@ def main():
             prev_used = used
             time.sleep(2.0)
             rows = get_ps_rows()
-        print(f"[capture] task slots: used={len(rows)} free={max(0, 128 - len(rows))}")
+        print(f"[capture] task slots: used={len(rows)} free={max(0, MAX_TASKS - len(rows))}")
         stale_rec = [p for p, g, l in rows if "wifi_recorder" in l and "uorb_wifi_recorder" not in l]
         stale_uorb = [p for p, g, l in rows if "uorb_wifi_recorder" in l]
         for p in stale_rec + stale_uorb:
@@ -371,17 +374,17 @@ def main():
             kill_task(p)
         if stale_rec or stale_uorb:
             rows = get_ps_rows()
-        if 128 - len(rows) < 5:
+        if MAX_TASKS - len(rows) < 5:
             for p, g, l in rows:
                 if re.search(r"\b(mico_statpoint|sp_nxreq|statpoint)\b", l):
                     kill_task(p)
             rows = get_ps_rows()
-        if 128 - len(rows) < 4:
+        if MAX_TASKS - len(rows) < 4:
             for p, g, l in rows:
                 if "mico_memory_monitor" in l or "mico_memory_manager" in l:
                     kill_task(p)
             rows = get_ps_rows()
-        print(f"[capture] task slots after cleanup: used={len(rows)} free={max(0, 128 - len(rows))}")
+        print(f"[capture] task slots after cleanup: used={len(rows)} free={max(0, MAX_TASKS - len(rows))}")
 
         # Props are runtime-only (lost on reboot); set them over whatever transport we use.
         console.send("setprop uorb_wifi_recorder.unlock true", wait=0.3, expect_prompt=True)

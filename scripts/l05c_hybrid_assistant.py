@@ -129,6 +129,109 @@ LLM_TOOL_SPECS = [
     },
 ]
 
+HA_TOOL_SPECS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "ha_list_entities",
+            "description": (
+                "Search Home Assistant entities by name/query or domain and return their current states. "
+                "Call this before controlling a device if you are not sure about the exact entity_id."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Device name or keyword, e.g. 客厅灯 / 空调 / 电视"},
+                    "domain": {"type": "string", "description": "Optional Home Assistant domain, e.g. light, switch, climate, media_player"},
+                    "limit": {"type": "integer", "description": "Maximum results, 1-30", "default": 10},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ha_call_service",
+            "description": (
+                "Call an allowed Home Assistant service to control smart-home devices, "
+                "e.g. light.turn_off, switch.toggle, climate.set_temperature, media_player.volume_set. "
+                "Use an exact entity_id returned by ha_list_entities; never invent entity IDs."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "domain": {"type": "string", "description": "Service domain, e.g. light, switch, climate, media_player"},
+                    "service": {"type": "string", "description": "Service name, e.g. turn_on, turn_off, toggle, set_temperature"},
+                    "entity_id": {"type": "string", "description": "Target entity_id, e.g. light.living_room (one entity per call)"},
+                    "service_data": {
+                        "type": "object",
+                        "description": "Optional service data, e.g. {\"temperature\": 26} or {\"brightness_pct\": 50}",
+                    },
+                },
+                "required": ["domain", "service", "entity_id"],
+            },
+        },
+    },
+]
+
+# Safe-by-default allowlist for voice smart-home control.  Dangerous domains
+# (locks, alarm panels, cameras, arbitrary scripts/shells) are denied unless
+# the user explicitly opts into a wider policy in config.
+HA_DEFAULT_ALLOW_DOMAINS = [
+    "light", "switch", "fan", "climate", "media_player", "scene",
+    "input_boolean", "humidifier",
+]
+HA_DEFAULT_DENY_DOMAINS = [
+    "lock", "alarm_control_panel", "camera", "vacuum", "automation",
+    "script", "shell_command", "rest_command", "notify", "command_line",
+    "telegram", "button", "input_button", "remote", "number", "select", "text",
+]
+HA_DEFAULT_SERVICES = {
+    "light": ["turn_on", "turn_off", "toggle"],
+    "switch": ["turn_on", "turn_off", "toggle"],
+    "fan": ["turn_on", "turn_off", "toggle", "set_percentage"],
+    "input_boolean": ["turn_on", "turn_off", "toggle"],
+    "humidifier": ["turn_on", "turn_off", "toggle", "set_humidity"],
+    "climate": ["turn_on", "turn_off", "set_temperature", "set_hvac_mode", "set_fan_mode", "set_swing_mode"],
+    "media_player": [
+        "turn_on", "turn_off", "volume_set", "volume_mute",
+        "media_play_pause", "media_next_track", "media_previous_track",
+    ],
+    "cover": ["open_cover", "close_cover", "stop_cover", "set_cover_position", "toggle"],
+    "scene": ["turn_on"],
+}
+HA_ENTITY_ATTR_KEYS = (
+    "current_temperature", "temperature", "hvac_action", "hvac_mode", "hvac_modes",
+    "min_temp", "max_temp", "brightness", "color_mode", "color_temp_kelvin",
+    "rgb_color", "percentage", "preset_mode", "humidity", "target_humidity",
+    "current_position", "volume_level", "is_volume_muted", "source", "media_title",
+    "app_name", "unit_of_measurement", "device_class",
+)
+
+# Natural smart-home commands that should be hijacked immediately instead of
+# waiting for Xiaomi cloud to answer "device not found".  Applied to the
+# normalized text after the wake word.
+HA_DEFAULT_TRIGGER_PATTERNS = [
+    r"(?:查询|查一下|查查|看一下|看看|问一下|告诉我).{0,12}(?:空调|加湿器|风扇|电视|灯|台灯|窗帘|场景|湿度|室温|室内温度|家里温度)",
+    r"(?:空调|加湿器|风扇|电视|灯|台灯|窗帘|场景|湿度|室温|室内温度|家里温度).{0,12}(?:多少度|多少|几度|多少湿度|什么模式|状态|开着|开了|关着|关了|怎么样|温度|亮度|音量|湿度|开了没|关了吗|开着吗|开着没|几档)",
+    r"(?:打开|关闭|关掉|开一下|关一下|开启|启动|停止|调高|调低|调到|调成|设为|设成|切换|切到).{0,14}(?:空调|加湿器|风扇|电视|灯|台灯|窗帘|场景|温度|制冷|制热|除湿|送风|亮度|音量|湿度)",
+    r"(?:空调|加湿器|风扇|电视|灯|台灯|窗帘|场景).{0,10}(?:打开|关闭|关掉|开一下|关一下|开启|启动|停止|调高|调低|调到|调成|设为|设成|切到|切换)",
+    r"(?:开灯|关灯|打开空调|关闭空调|关空调|开空调|空调温度|电视音量|客厅灯|卧室灯|加湿器)",
+]
+
+HA_AC_MODE_NAMES = {
+    "cool": "制冷", "heat": "制热", "dry": "除湿",
+    "fan_only": "送风", "auto": "自动", "off": "关闭",
+}
+HA_AC_MODE_KEYS = {
+    "制冷": "cool", "制热": "heat", "除湿": "dry", "送风": "fan_only",
+    "自动": "auto", "冷风": "cool", "热风": "heat",
+}
+HA_ASR_AC_CONFUSIONS = (
+    "酷狗", "库狗", "苦狗", "酷够",
+    "空掉", "空条", "空凋", "科调", "孔调", "控调", "空挑",
+)
+
 WEB_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -463,11 +566,12 @@ class StreamingVAD:
 
     def __init__(self, model, on_partial=None, threshold=60.0,
                  min_speech_ms=240, silence_ms=650, max_utterance_s=15.0,
-                 preroll_ms=350, vosk_gain=1.0):
+                 preroll_ms=350, vosk_gain=1.0, noise_margin=18.0):
         self.model = model
         self.on_partial = on_partial
         frame_ms = 20
         self.threshold = threshold
+        self.noise_margin = float(noise_margin)
         self.vosk_gain = float(vosk_gain)
         self.min_speech_frames = max(1, min_speech_ms // frame_ms)
         self.silence_frames = max(1, silence_ms // frame_ms)
@@ -489,7 +593,8 @@ class StreamingVAD:
     def threshold_now(self):
         # Keep just above the running room-noise floor; human speech through
         # the speaker mics can be much softer than the cloud TTS playback.
-        return max(self.threshold, self.noise_floor * 1.8, self.noise_floor + 35.0)
+        return max(self.threshold, self.noise_floor * 1.8,
+                   self.noise_floor + self.noise_margin)
 
     def reset_utterance(self):
         self.in_speech = False
@@ -1011,6 +1116,16 @@ class HybridAssistant:
     def __init__(self, args, cfg):
         self.args = args
         self.cfg = cfg
+        ha_cfg = cfg.get("ha") or {}
+        self.ha_control_cfg = cfg.get("ha_control") or {}
+        self.ha_control_enabled = bool(self.ha_control_cfg.get(
+            "enabled", bool(ha_cfg.get("url") and ha_cfg.get("token"))))
+        self.ha_trigger_patterns = (self.ha_control_cfg.get("trigger_patterns")
+                                    or HA_DEFAULT_TRIGGER_PATTERNS)
+        self.ha_trigger_re = re.compile(
+            "|".join(f"(?:{p})" for p in self.ha_trigger_patterns), re.I)
+        self._ha_states_cache = None
+        self._ha_states_ts = 0.0
         self.base_dir = Path(cfg["_config_path"]).resolve().parent.parent
         self.model = None
         self.wake_words = [normalize_match(w) for w in cfg.get("wake_words", ["小爱同学"]) if normalize_match(w)]
@@ -1040,6 +1155,11 @@ class HybridAssistant:
         self.cloud_log_baseline_texts = set()
         self.cloud_asr_poll_s = float(cfg.get("cloud_asr_poll_s", 0.5))
         self.cloud_asr_idle_poll_s = float(cfg.get("cloud_asr_idle_poll_s", 3.0))
+        self.cloud_asr_primary = bool(cfg.get("cloud_asr_primary", False))
+        self.cloud_asr_primary_timeout_s = float(cfg.get("cloud_asr_primary_timeout_s", 6.0))
+        self.pending_cloud_utterance = None
+        self.last_cloud_asr_handled_ts = 0.0
+        self.last_console_retry = 0.0
         self.cloud_listen_timeout_s = float(cfg.get("cloud_listen_timeout_s", 10.0))
         self.cloud_asr_last_poll = 0.0
         self.cloud_asr_seen = set()
@@ -1115,6 +1235,21 @@ class HybridAssistant:
             timeout=8.0,
         )
         log("[telnet] reconnected")
+
+    def ensure_console(self):
+        if self.console is not None:
+            return True
+        now = time.time()
+        if now - self.last_console_retry < 2.0:
+            return False
+        self.last_console_retry = now
+        try:
+            self.reconnect_console()
+            return True
+        except Exception as e:
+            log(f"[telnet] reconnect failed: {e}")
+            self.console = None
+            return False
 
     def send(self, cmd, timeout=5.0):
         if self.console is None:
@@ -1271,7 +1406,7 @@ class HybridAssistant:
         Trailing `&` returns the NSH prompt in ~60 ms while the local
         "退出小爱" query keeps running in a background task for ~8 s, so the
         audio loop is never blocked.  One telnet session only: extra sessions
-        plus the speaker's voice stack can exhaust its 128 task slots.
+        plus the speaker's voice stack can exhaust task slots (128 stock / 256 patched).
         """
         idx = self.cfg.get("interrupt", {}).get("soundbox_exit_index", 24)
         self.send(f"aivsproxy soundBoxCtl {idx} &", timeout=5)
@@ -1437,13 +1572,14 @@ class HybridAssistant:
                     latest_text = text.strip()
                 if payload.get("is_final"):
                     has_final = True
-            elif name in ("StartAnswer", "FinishAnswer", "Finish"):
+            elif name in ("StartAnswer", "FinishAnswer"):
                 has_answer = True
         return awaken, latest_text, has_final, has_answer
 
     @staticmethod
     def _parse_instruction_asr(raw):
         results = []
+        last_text = {}
         for line in (raw or "").replace("\r", "").splitlines():
             line = line.strip()
             if not line.startswith("{"):
@@ -1458,6 +1594,7 @@ class HybridAssistant:
             if hdr.get("name") != "RecognizeResult" or hdr.get("namespace") != "SpeechRecognizer":
                 continue
             payload = obj.get("payload") or {}
+            dialog_id = hdr.get("dialog_id") or ""
             text = ""
             res = payload.get("results")
             if isinstance(res, list):
@@ -1465,19 +1602,42 @@ class HybridAssistant:
                     if isinstance(item, dict) and isinstance(item.get("text"), str):
                         text = item["text"]
             text = text.strip()
+            is_final = bool(payload.get("is_final"))
             if text:
+                last_text[dialog_id] = text
+            if is_final:
+                # Xiaomi sometimes sends an empty final result after useful
+                # partials.  Treat the last non-empty partial as that final so
+                # short "请..." commands are not dropped silently.
+                final_text = text or last_text.get(dialog_id, "")
+                if final_text and (text or len(final_text) >= 2):
+                    results.append({
+                        "dialog_id": dialog_id,
+                        "final": True,
+                        "text": final_text,
+                    })
+                    last_text.pop(dialog_id, None)
+            elif text:
                 results.append({
-                    "dialog_id": hdr.get("dialog_id") or "",
-                    "final": bool(payload.get("is_final")),
+                    "dialog_id": dialog_id,
+                    "final": False,
                     "text": text,
                 })
         return results
 
     def _snapshot_instruction_log(self):
+        if self.console is None:
+            return ""
         try:
             return self.send("cat /tmp/aivs/instruction.log", timeout=2)
         except Exception as e:
             log(f"[cloud-asr] snapshot failed: {e}")
+            try:
+                if self.console is not None:
+                    self.console.close()
+            except Exception:
+                pass
+            self.console = None
             return ""
 
     def poll_cloud_asr(self):
@@ -1488,6 +1648,8 @@ class HybridAssistant:
         route its final transcripts through the same command analyzer.
         """
         if self.cloud_asr_poll_s <= 0:
+            return
+        if self.console is None:
             return
         now = time.time()
         vad_active = bool(self.vad and getattr(self.vad, "in_speech", False)) \
@@ -1641,6 +1803,450 @@ class HybridAssistant:
                     self.awaiting_cloud_until = 0.0
                     return
 
+    # ---------- Home Assistant smart-home tools ----------
+    def _ha_control_url_token(self):
+        ha = self.cfg.get("ha") or {}
+        return (ha.get("url") or "").rstrip("/"), ha.get("token") or ""
+
+    def _ha_timeout(self, default=8.0):
+        cfg = self.ha_control_cfg or {}
+        try:
+            return max(1.0, float(cfg.get("timeout", default)))
+        except (TypeError, ValueError):
+            return default
+
+    def _ha_api_request(self, method, path, payload=None, timeout=None):
+        base, token = self._ha_control_url_token()
+        if not base or not token:
+            raise RuntimeError("Home Assistant 配置不完整")
+        data = None
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            base + path, data=data, method=method,
+            headers={"Authorization": "Bearer " + token,
+                     "Content-Type": "application/json"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout or self._ha_timeout()) as resp:
+            raw = resp.read()
+        if not raw:
+            return None
+        return json.loads(raw.decode("utf-8"))
+
+    def _ha_states(self, force=False):
+        try:
+            ttl = max(0.0, float((self.ha_control_cfg or {}).get("cache_ttl_s", 15.0)))
+        except (TypeError, ValueError):
+            ttl = 15.0
+        now = time.time()
+        if (not force and self._ha_states_cache is not None
+                and now - self._ha_states_ts < ttl):
+            return self._ha_states_cache
+        data = self._ha_api_request("GET", "/api/states")
+        if not isinstance(data, list):
+            raise RuntimeError("Home Assistant /api/states 返回格式异常")
+        self._ha_states_cache = data
+        self._ha_states_ts = time.time()
+        return data
+
+    def _ha_aliases(self):
+        raw = (self.ha_control_cfg or {}).get("entity_aliases") or {}
+        out = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                    out[normalize_match(k)] = v.strip().lower()
+        return out
+
+    def _ha_allowed_domains(self):
+        cfg = self.ha_control_cfg or {}
+        allow = cfg.get("allow_domains")
+        if allow is None:
+            allow = HA_DEFAULT_ALLOW_DOMAINS
+        deny = cfg.get("deny_domains")
+        if deny is None:
+            deny = HA_DEFAULT_DENY_DOMAINS
+        allow_set = {str(x).strip().lower() for x in allow if str(x).strip()}
+        deny_set = {str(x).strip().lower() for x in deny if str(x).strip()}
+        return allow_set - deny_set
+
+    def _ha_allowed_services(self, domain):
+        cfg = self.ha_control_cfg or {}
+        custom = cfg.get("allowed_services") or {}
+        if isinstance(custom, dict) and domain in custom:
+            return {str(x).strip().lower() for x in (custom.get(domain) or []) if str(x).strip()}
+        return set(HA_DEFAULT_SERVICES.get(domain, []))
+
+    @staticmethod
+    def _ha_match_score(query, texts):
+        q = normalize_match(query or "")
+        if not q:
+            return 0.0
+        core = re.sub(
+            r"(?:请|帮我|帮忙|把|一下|那个|的|打开|关闭|关掉|开启|调到|调成|设置成|设置)",
+            "", q)
+        best = 0.0
+        for text in texts:
+            t = normalize_match(text or "")
+            if not t:
+                continue
+            if q == t or (core and core == t):
+                return 100.0
+            if q in t or (core and core in t):
+                best = max(best, 85.0 + len(core or q) / max(1.0, len(t)) * 10.0)
+            elif t in q:
+                best = max(best, 75.0 + len(t) / max(1.0, len(q)) * 10.0)
+            else:
+                if core:
+                    chars = set(core)
+                    ratio = sum(1 for ch in chars if ch in t) / max(1, len(chars))
+                    if ratio >= 0.5:
+                        best = max(best, 40.0 + ratio * 20.0)
+                ratio = difflib.SequenceMatcher(None, core or q, t).ratio()
+                if ratio >= 0.45:
+                    best = max(best, ratio * 50.0)
+        return best
+
+    def _ha_brief(self, st, aliases=None):
+        eid = str(st.get("entity_id") or "")
+        attrs = st.get("attributes") or {}
+        name = attrs.get("friendly_name") or eid
+        extras = []
+        for key in HA_ENTITY_ATTR_KEYS:
+            if key in attrs and attrs[key] not in (None, "", []):
+                val = attrs[key]
+                if isinstance(val, (list, dict)):
+                    val = json.dumps(val, ensure_ascii=False)
+                extras.append(f"{key}={val}")
+        alias_list = []
+        if aliases:
+            for alias, target in aliases.items():
+                if target == eid.lower():
+                    alias_list.append(alias)
+        alias_txt = f" 别名={','.join(alias_list)}" if alias_list else ""
+        extra_txt = ("; " + ", ".join(extras[:8])) if extras else ""
+        return f"- {eid} | 名称={name}{alias_txt} | 状态={st.get('state')}{extra_txt}"
+
+    def ha_list_entities(self, query="", domain="", limit=10):
+        if not self.ha_control_enabled:
+            return "Home Assistant 智能家居控制未启用"
+        try:
+            states = self._ha_states()
+        except urllib.error.HTTPError as e:
+            log(f"[ha-tool] list HTTP {e.code}")
+            return f"查询 Home Assistant 失败（HTTP {e.code}）"
+        except Exception as e:
+            log(f"[ha-tool] list failed: {e}")
+            return f"查询 Home Assistant 失败：{e}"
+        query = str(query or "").strip()
+        domain = str(domain or "").strip().lower()
+        try:
+            limit = max(1, min(30, int(limit or 10)))
+        except (TypeError, ValueError):
+            limit = 10
+        aliases = self._ha_aliases()
+        alias_target = aliases.get(normalize_match(query)) if query else None
+        if not query and not domain:
+            counts = {}
+            allowed = self._ha_allowed_domains()
+            for st in states:
+                eid = str(st.get("entity_id") or "")
+                dom = eid.split(".", 1)[0].lower() if "." in eid else ""
+                if dom in allowed:
+                    counts[dom] = counts.get(dom, 0) + 1
+            summary = ", ".join(f"{d}={c}" for d, c in sorted(counts.items())) or "无"
+            return f"可控制的 Home Assistant 域：{summary}。请提供 query 或 domain 来搜索实体。"
+        scored = []
+        for st in states:
+            eid = str(st.get("entity_id") or "")
+            if not eid or "." not in eid:
+                continue
+            dom = eid.split(".", 1)[0].lower()
+            if domain and dom != domain:
+                continue
+            attrs = st.get("attributes") or {}
+            name = str(attrs.get("friendly_name") or "")
+            if alias_target and eid.lower() != alias_target:
+                continue
+            alias_list = [a for a, target in aliases.items() if target == eid.lower()]
+            if query:
+                score = self._ha_match_score(query, [name, eid] + alias_list)
+                if score <= 0:
+                    continue
+            else:
+                score = 1.0
+            scored.append((score, eid, st))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        if scored:
+            top = scored[0][0]
+            if top >= 80.0:
+                cutoff = max(80.0, top * 0.85)
+            else:
+                cutoff = max(30.0, top * 0.7)
+            scored = [item for item in scored if item[0] >= cutoff]
+            allowed = self._ha_allowed_domains()
+
+            def _sort_key(item):
+                score, eid, _ = item
+                dom = eid.split(".", 1)[0].lower()
+                return (0 if dom in allowed else 1, -score, eid)
+
+            scored.sort(key=_sort_key)
+        if not scored:
+            return f"没有找到匹配的实体（query={query!r}, domain={domain!r}）。"
+        lines = [f"匹配到 {len(scored)} 个实体（显示前 {min(len(scored), limit)} 个）："]
+        for _, _, st in scored[:limit]:
+            lines.append(self._ha_brief(st, aliases))
+        log(f"[ha-tool] list query={query!r} domain={domain!r} -> {len(scored)} matches")
+        return "\n".join(lines)
+
+    def _resolve_ha_entity(self, value, states, aliases):
+        raw = str(value or "").strip()
+        if not raw:
+            return None
+        key = normalize_match(raw)
+        if key in aliases:
+            return aliases[key]
+        low = raw.lower()
+        if re.match(r"^[a-z_]+\.[a-z0-9_]+$", low):
+            return low
+        hits = []
+        for st in states:
+            eid = str(st.get("entity_id") or "").lower()
+            name = normalize_match(str((st.get("attributes") or {}).get("friendly_name") or ""))
+            if key and key == name:
+                hits.append(eid)
+        for alias, target in aliases.items():
+            if alias == key:
+                hits.append(target)
+        unique = list(dict.fromkeys(hits))
+        return unique[0] if len(unique) == 1 else None
+
+    def ha_call_service(self, domain, service, entity_id, service_data=None):
+        if not self.ha_control_enabled:
+            return "Home Assistant 智能家居控制未启用"
+        domain = str(domain or "").strip().lower()
+        service = str(service or "").strip().lower()
+        if not re.match(r"^[a-z_]+$", domain) or not re.match(r"^[a-z_]+$", service):
+            return "服务参数不合法：domain/service 必须是 Home Assistant 标识符"
+        allowed_domains = self._ha_allowed_domains()
+        if domain not in allowed_domains:
+            return (f"不允许控制 {domain} 域；当前允许："
+                    f"{', '.join(sorted(allowed_domains))}")
+        allowed_services = self._ha_allowed_services(domain)
+        if service not in allowed_services:
+            return (f"不允许执行 {domain}.{service}；"
+                    f"当前允许的服务：{', '.join(sorted(allowed_services)) or '无'}")
+        if service_data is None:
+            data = {}
+        elif isinstance(service_data, dict):
+            data = dict(service_data)
+        else:
+            return "service_data 必须是对象"
+        try:
+            if len(json.dumps(data, ensure_ascii=False)) > 4096:
+                return "service_data 过大"
+        except (TypeError, ValueError):
+            return "service_data 无法序列化"
+        try:
+            states = self._ha_states()
+        except urllib.error.HTTPError as e:
+            log(f"[ha-tool] state fetch HTTP {e.code}")
+            return f"读取 Home Assistant 实体失败（HTTP {e.code}）"
+        except Exception as e:
+            log(f"[ha-tool] state fetch failed: {e}")
+            return f"读取 Home Assistant 实体失败：{e}"
+        if isinstance(entity_id, (list, tuple)):
+            raw_ids = [str(x).strip() for x in entity_id if str(x).strip()]
+        else:
+            raw_ids = [x.strip() for x in re.split(r"[,，\s]+", str(entity_id or "")) if x.strip()]
+        if not raw_ids:
+            return "缺少 entity_id"
+        aliases = self._ha_aliases()
+        state_map = {str(st.get("entity_id") or "").lower(): st for st in states}
+        resolved = []
+        for raw in raw_ids:
+            eid = self._resolve_ha_entity(raw, states, aliases)
+            if not eid:
+                try:
+                    states = self._ha_states(force=True)
+                    state_map = {str(st.get("entity_id") or "").lower(): st for st in states}
+                except Exception:
+                    pass
+                eid = self._resolve_ha_entity(raw, states, aliases)
+            if not eid:
+                return f"未找到实体：{raw}（请先用 ha_list_entities 搜索）"
+            if eid not in state_map:
+                return f"Home Assistant 中不存在实体：{eid}"
+            if eid.split(".", 1)[0].lower() != domain:
+                return f"实体 {eid} 不属于 {domain} 域"
+            resolved.append(eid)
+        allow_entities = self.ha_control_cfg.get("allowed_entities")
+        if allow_entities:
+            allow_set = {str(x).strip().lower() for x in allow_entities if str(x).strip()}
+            for eid in resolved:
+                if eid not in allow_set:
+                    return f"实体 {eid} 不在 ha_control.allowed_entities 白名单内"
+        payload = dict(data)
+        payload.pop("entity_id", None)
+        payload["entity_id"] = resolved[0] if len(resolved) == 1 else resolved
+        try:
+            result = self._ha_api_request(
+                "POST", f"/api/services/{domain}/{service}", payload,
+                timeout=self._ha_timeout(10.0))
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "replace")[:200]
+            except Exception:
+                pass
+            log(f"[ha-tool] call {domain}.{service} HTTP {e.code}: {body[:120]}")
+            return f"Home Assistant 调用失败（HTTP {e.code}）：{body}"
+        except Exception as e:
+            log(f"[ha-tool] call {domain}.{service} failed: {e}")
+            return f"Home Assistant 调用失败：{e}"
+        self._ha_states_cache = None
+        self._ha_states_ts = 0.0
+        changed = []
+        if isinstance(result, list):
+            for st in result:
+                if isinstance(st, dict) and st.get("entity_id"):
+                    eid = str(st.get("entity_id"))
+                    attrs = st.get("attributes") or {}
+                    changed.append(f"{attrs.get('friendly_name') or eid}({eid})={st.get('state')}")
+        names = []
+        for eid in resolved:
+            attrs = (state_map.get(eid) or {}).get("attributes") or {}
+            names.append(str(attrs.get("friendly_name") or eid))
+        log(f"[ha-tool] call {domain}.{service} entities={resolved} "
+            f"data_keys={sorted(k for k in payload if k != 'entity_id')} -> ok")
+        detail = ("；状态：" + ", ".join(changed[:8])) if changed else ""
+        return f"已执行 {domain}.{service}，目标：{', '.join(names)}{detail}"
+
+    # ---------- local fast path for simple AC commands ----------
+    @staticmethod
+    def _ha_fmt_temp(value):
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            return str(value)
+        return str(int(f)) if f.is_integer() else f"{f:.1f}"
+
+    def _ha_direct_ac_action(self, query):
+        if not self.ha_control_enabled:
+            return None
+        q = normalize_match(query)
+        if "空调" not in q or "549" in q:
+            return None
+        target = self._ha_aliases().get(normalize_match("空调"))
+        if not target or not target.startswith("climate."):
+            return None
+        q_temp = re.sub(
+            r"[\s，。！？、,!?;；:：\"'“”‘’()（）\[\]【】<>《》~～·…\-—]+",
+            "", query or "").replace("小艾", "小爱").replace("晓爱", "小爱").lower()
+        m = re.search(
+            r"(?:温度)?(?:调到|调成|调至|调为|开到|设定为|设定成|设为|设成|设置成|设置为|设定|设置)(\d+(?:\.\d+)?)度?",
+            q_temp)
+        if m and not re.search(r"(?:多少|几)度", q):
+            return {"kind": "set_temperature", "temp": float(m.group(1)), "target": target}
+        m = re.search(
+            r"(?:调到|调成|切换到|切到|设为|设成)(制冷|制热|除湿|送风|自动|冷风|热风)(?:模式)?",
+            q)
+        if m:
+            return {"kind": "set_hvac_mode", "mode_name": m.group(1), "target": target}
+        if re.search(r"(?:多少度|几度|什么模式|状态|怎么样|温度|湿度|开着吗|开着没|开了吗|开了没|关着吗|关着没|关了吗|关了没|开没开|开着|关着|制冷还是制热|制热还是制冷|模式|^空调$)", q) or re.search(r"(?:查询|查一下|看看|看一下).{0,8}空调", q):
+            return {"kind": "query", "target": target}
+        if re.search(r"(?:关闭|关掉|关一下|关了|关)空调|空调(?:关闭|关掉|关一下|关了|关)", q):
+            return {"kind": "turn_off", "target": target}
+        if re.search(r"(?:打开|开启|开一下|开了|开)空调|空调(?:打开|开启|开一下|开了|开)", q):
+            return {"kind": "turn_on", "target": target}
+        return None
+
+    def _ha_direct_find_state(self, target, force=False):
+        states = self._ha_states(force=force)
+        for st in states:
+            if str(st.get("entity_id") or "").lower() == target.lower():
+                return st
+        return None
+
+    def _ha_direct_ac_status(self, target):
+        st = self._ha_direct_find_state(target, force=True)
+        if not st:
+            return "没有找到本地空调实体。"
+        attrs = st.get("attributes") or {}
+        state = str(st.get("state") or "")
+        current = attrs.get("current_temperature")
+        if current is None:
+            current = attrs.get("indoor_temperature")
+        target_temp = attrs.get("temperature")
+        if state == "off":
+            parts = ["空调现在是关着的"]
+        else:
+            mode = HA_AC_MODE_NAMES.get(state, state or "未知")
+            parts = [f"空调现在开着，{mode}模式"]
+            if target_temp is not None:
+                parts.append(f"设定{self._ha_fmt_temp(target_temp)}度")
+        if current is not None:
+            parts.append(f"屋里{self._ha_fmt_temp(current)}度")
+        return "，".join(parts) + "。"
+
+    def _ha_direct_ac_control(self, action):
+        target = action["target"]
+        kind = action["kind"]
+        if kind == "set_temperature":
+            temp = action["temp"]
+            st = self._ha_direct_find_state(target, force=True)
+            attrs = (st or {}).get("attributes") or {}
+            lo = attrs.get("min_temp", 16)
+            hi = attrs.get("max_temp", 30)
+            if temp < float(lo) or temp > float(hi):
+                return f"空调温度只能设置在{self._ha_fmt_temp(lo)}到{self._ha_fmt_temp(hi)}度之间。"
+            result = self.ha_call_service(
+                "climate", "set_temperature", target, {"temperature": temp})
+            if result.startswith("已执行"):
+                return f"好的，空调温度调到{self._ha_fmt_temp(temp)}度。"
+            return result
+        if kind == "set_hvac_mode":
+            mode_name = action["mode_name"]
+            mode = HA_AC_MODE_KEYS.get(mode_name)
+            if not mode:
+                return f"不支持的空调模式：{mode_name}。"
+            st = self._ha_direct_find_state(target, force=True)
+            attrs = (st or {}).get("attributes") or {}
+            modes = attrs.get("hvac_modes") or []
+            if modes and mode not in modes:
+                return f"这台空调不支持{mode_name}模式。"
+            result = self.ha_call_service(
+                "climate", "set_hvac_mode", target, {"hvac_mode": mode})
+            if result.startswith("已执行"):
+                return f"好的，空调已切换到{mode_name}模式。"
+            return result
+        if kind == "turn_off":
+            result = self.ha_call_service("climate", "turn_off", target)
+            return "好的，空调已关闭。" if result.startswith("已执行") else result
+        if kind == "turn_on":
+            result = self.ha_call_service("climate", "turn_on", target)
+            return "好的，空调已打开。" if result.startswith("已执行") else result
+        return None
+
+    def handle_ha_direct_query(self, query):
+        action = self._ha_direct_ac_action(query)
+        if action is None:
+            return None
+        try:
+            if action["kind"] == "query":
+                reply = self._ha_direct_ac_status(action["target"])
+            else:
+                reply = self._ha_direct_ac_control(action)
+            log(f"[ha-direct] {action['kind']} query={query!r} -> {reply!r}")
+            return reply
+        except urllib.error.HTTPError as e:
+            log(f"[ha-direct] HTTP {e.code}")
+            return f"Home Assistant 请求失败（HTTP {e.code}）。"
+        except Exception as e:
+            log(f"[ha-direct] failed: {e}")
+            return "Home Assistant 暂时连不上。"
+
     # ---------- TTS via HA ----------
     def estimate_tts_seconds(self, text):
         n = len(re.sub(r"\s", "", text or ""))
@@ -1777,49 +2383,79 @@ class HybridAssistant:
                 "需要调用工具时直接发起工具调用，不要先输出过程解说；拿到结果后再用简洁口语回答。"
                 "回复会直接转成音箱语音，保持简短、口语化，不要使用 Markdown。"
             )
+        if self.ha_control_enabled:
+            out += (
+                "\n\n你可以通过 ha_list_entities 查询 Home Assistant 实体，通过 ha_call_service 控制允许的智能家居设备。"
+                "当用户要求打开、关闭、调节某个灯、开关、空调、电视、风扇等设备时，先用 ha_list_entities 按名称或域搜索，"
+                "确认准确的 entity_id 后再调用 ha_call_service；有多个同名设备或找不到时先向用户确认，不要猜测 entity_id。"
+                "如果配置了实体别名（例如用户只说“空调”），列表会直接返回该别名绑定的唯一默认实体，"
+                "此时直接使用它，不要再反问或改选其他同名设备。"
+                "只控制用户明确要求的设备，不要擅自控制其他设备；执行结果要如实告诉用户，锁、警报、脚本等默认安全限制内无法控制。"
+                "控制完成后用简洁口语回复，不需要念出 entity_id。"
+            )
         return out
+
+    def llm_tool_specs(self):
+        specs = []
+        if (self.cfg.get("web") or {}).get("enabled", True):
+            specs.extend(LLM_TOOL_SPECS)
+        if self.ha_control_enabled:
+            specs.extend(HA_TOOL_SPECS)
+        return specs
 
     def query_llm(self, user_text):
         llm = self.cfg.get("llm") or {}
-        base = llm.get("base_url", "https://api.deepseek.com").rstrip("/")
-        path = llm.get("chat_path", "/chat/completions")
-        if not path.startswith("/"):
-            path = "/" + path
-        url = base + path
+        url, headers = self._llm_url_headers()
+        headers = dict(headers)
+        headers["Accept"] = "application/json"
         max_turns = int(llm.get("max_history_turns", 12))
-        messages = [{"role": "system", "content": self.render_system_prompt()}]
-        messages.extend(self.history[-max_turns * 2:])
-        messages.append({"role": "user", "content": user_text})
-        payload = {
-            "model": llm.get("model", "deepseek-flash"),
-            "messages": messages,
-            "stream": False,
-            "temperature": llm.get("temperature", 0.8),
-            "max_tokens": llm.get("max_tokens", 350),
-        }
-        thinking = llm.get("thinking")
-        if thinking:
-            payload["thinking"] = {"type": thinking}
-        headers = {"Content-Type": "application/json"}
-        if llm.get("api_key"):
-            headers["Authorization"] = "Bearer " + llm["api_key"]
-        req = urllib.request.Request(
-            url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers, method="POST")
+        messages = self._llm_messages_for(user_text)
+        tools = self.llm_tool_specs()
+        max_rounds = max(
+            int((self.cfg.get("web") or {}).get("max_tool_rounds", 3)),
+            int((self.ha_control_cfg or {}).get("max_tool_rounds", 4)),
+        ) if tools else 0
         t0 = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=float(llm.get("timeout", 30))) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            msg = data["choices"][0]["message"]["content"].strip()
-            msg = clean_for_tts(msg)
-            log(f"[llm] {time.time()-t0:.2f}s reply={msg!r}")
-            if not msg:
-                return None
-            self.history.append({"role": "user", "content": user_text})
-            self.history.append({"role": "assistant", "content": msg})
-            self.history = self.history[-max_turns * 2:]
-            self._save_state()
-            return msg
+            for rnd in range(max_rounds + 1):
+                payload = self._llm_payload(
+                    messages, stream=False,
+                    tools=tools if (tools and rnd < max_rounds) else None)
+                req = urllib.request.Request(
+                    url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=float(llm.get("timeout", 30))) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                message = data["choices"][0]["message"]
+                content = message.get("content") or ""
+                tool_calls = message.get("tool_calls") or []
+                if tool_calls:
+                    messages.append({
+                        "role": "assistant",
+                        "content": content or None,
+                        "tool_calls": tool_calls,
+                    })
+                    for i, tc in enumerate(tool_calls):
+                        fn = tc.get("function") or {}
+                        name = fn.get("name") or ""
+                        args = fn.get("arguments") or "{}"
+                        result = self.execute_llm_tool(name, args)
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id") or f"call_{rnd}_{i}",
+                            "content": result,
+                        })
+                    continue
+                msg = clean_for_tts(content)
+                log(f"[llm] {time.time()-t0:.2f}s reply={msg!r}")
+                if not msg:
+                    return None
+                self.history.append({"role": "user", "content": user_text})
+                self.history.append({"role": "assistant", "content": msg})
+                self.history = self.history[-max_turns * 2:]
+                self._save_state()
+                return msg
+            return None
         except Exception as e:
             log(f"[llm] request failed after {time.time()-t0:.2f}s: {e}")
             return None
@@ -1864,8 +2500,13 @@ class HybridAssistant:
         """Stream a DeepSeek answer to speaker TTS, optionally using web tools."""
         llm = self.cfg.get("llm") or {}
         web_cfg = self.cfg.get("web") or {}
-        use_tools = bool(web_cfg.get("enabled", True))
-        max_rounds = max(0, int(web_cfg.get("max_tool_rounds", 3)))
+        tools = self.llm_tool_specs()
+        use_tools = bool(tools)
+        max_rounds = max(
+            int(web_cfg.get("max_tool_rounds", 3)),
+            int((self.ha_control_cfg or {}).get("max_tool_rounds", 4)),
+        ) if use_tools else 0
+        max_rounds = max(0, max_rounds)
         url, headers = self._llm_url_headers()
         messages = self._llm_messages_for(user_text)
         speaker = StreamingSpeaker(self, max_chars=int(llm.get("stream_chunk_chars", 36)))
@@ -1875,7 +2516,7 @@ class HybridAssistant:
         failed = False
         for rnd in range(max_rounds + 1):
             include_tools = use_tools and rnd < max_rounds
-            payload = self._llm_payload(messages, stream=True, tools=LLM_TOOL_SPECS if include_tools else None)
+            payload = self._llm_payload(messages, stream=True, tools=tools if include_tools else None)
             req = urllib.request.Request(
                 url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 headers=headers, method="POST")
@@ -2065,6 +2706,16 @@ class HybridAssistant:
             result = self.web_search(args.get("query", ""), args.get("max_results", 5))
         elif name == "fetch_url":
             result = self.fetch_url(args.get("url", ""))
+        elif name == "ha_list_entities":
+            result = self.ha_list_entities(
+                args.get("query", ""), args.get("domain", ""), args.get("limit", 10))
+        elif name == "ha_call_service":
+            data = args.get("service_data")
+            if data is None:
+                data = args.get("data")
+            result = self.ha_call_service(
+                args.get("domain", ""), args.get("service", ""),
+                args.get("entity_id", ""), data)
         else:
             result = f"未知工具：{name}"
         log(f"[llm-tool] result {len(result)} chars: {result[:180]!r}")
@@ -2103,7 +2754,14 @@ class HybridAssistant:
             return ("ai_query", rem)
         if rem.startswith("请"):
             return ("please", rem)
+        if self._is_ha_trigger(rem):
+            return ("please", rem)
         return ("cloud_query", rem)
+
+    def _is_ha_trigger(self, rem):
+        if not getattr(self, "ha_control_enabled", False):
+            return False
+        return bool(getattr(self, "ha_trigger_re", None) and self.ha_trigger_re.search(rem or ""))
 
     def on_partial(self, partial_norm):
         """Called from StreamingVAD while the user is still speaking."""
@@ -2120,23 +2778,46 @@ class HybridAssistant:
             trigger = "agent_task"
         elif self.ai_mode:
             trigger = "ai_query" if rem else "ai_wake_only"
-        elif rem.startswith("请"):
+        elif kind == "please":
             trigger = "please"
         if not trigger:
             return
         self.vad.trigger_kind = trigger
         log(f"[trigger:partial] {trigger} text={partial_norm!r}")
         if trigger == "ai_wake_only" or trigger in ("please", "enter_ai", "exit_ai", "ai_query", "agent_task"):
-            self.suppress_cloud()
+            if self.cloud_asr_primary:
+                log(f"[cloud-asr] deferred cloud interrupt for {trigger}; waiting for cloud ASR")
+            else:
+                self.suppress_cloud()
 
     def extract_query(self, rem):
         q = rem
         wake_idx, wake = self.find_wake(q)
         if wake is not None:
             q = q[wake_idx + len(wake):]
-        if q.startswith("请"):
-            q = q[1:]
+        q = re.sub(r"^(?:请你|请您|请帮我|帮我|请)", "", q.strip())
         return q.strip()
+
+    def correct_asr_command(self, text):
+        """Fix common ASR mishearings of configured smart-home commands."""
+        if not text or not getattr(self, "ha_control_enabled", False):
+            return text
+        q = normalize_match(text)
+        if not q or len(q) > 24:
+            return text
+        if "空调" not in self._ha_aliases():
+            return text
+        if any(x in q for x in ("播放", "放一首", "放首", "音乐", "歌曲", "歌")):
+            return text
+        corrected = q
+        for wrong in HA_ASR_AC_CONFUSIONS:
+            if wrong in corrected:
+                corrected = corrected.replace(wrong, "空调")
+        if "空间" in corrected and re.search(
+                r"(?:关闭|关掉|打开|开启|调到|调成|多少度|几度|什么模式|状态|温度|开着|关着|开了|关了)",
+                corrected):
+            corrected = corrected.replace("空间", "空调")
+        return corrected if corrected != q else text
 
     def extract_agent_task(self, rem):
         q = rem
@@ -2194,21 +2875,75 @@ class HybridAssistant:
         else:
             self.speak_reply("我现在没连上 Claude 会话，任务没有发出去。")
 
+    def _defer_local_utterance(self, text, kind, rem, trigger_kind, allow_defer, source):
+        if not (allow_defer and self.cloud_asr_primary and source != "cloud_asr"):
+            return False
+        if self.last_cloud_asr_handled_ts and time.time() - self.last_cloud_asr_handled_ts < 5.0:
+            log(f"[cloud-asr] dropping local duplicate after cloud final: {text!r}")
+            return True
+        self.pending_cloud_utterance = {
+            "text": text,
+            "kind": kind,
+            "rem": rem,
+            "ts": time.time(),
+            "trigger_kind": trigger_kind,
+        }
+        log(f"[cloud-asr] deferring local trigger {kind} ({text!r}); waiting for cloud ASR final")
+        return True
+
+    def check_pending_cloud_utterance(self):
+        p = self.pending_cloud_utterance
+        if not p:
+            return
+        if time.time() - p["ts"] < self.cloud_asr_primary_timeout_s:
+            return
+        if self.cloud_suppressed:
+            return
+        self.pending_cloud_utterance = None
+        log(f"[cloud-asr] timeout waiting for cloud final; local fallback: {p['text']!r} ({p['kind']})")
+        utt = Utterance(pcm=b"", raw_text=p["text"], text=p["text"], duration=0.0,
+                        rms_avg=0.0, rms_peak=0.0, trigger_kind=p.get("trigger_kind"),
+                        source="vosk")
+        try:
+            self.handle_utterance(utt, allow_defer=False)
+        except Exception as e:
+            log(f"[cloud-asr] local fallback failed: {e}")
+            self.force_volume_restore()
+
     # ---------- utterance handling ----------
-    def handle_utterance(self, utt):
+    def handle_utterance(self, utt, allow_defer=True):
         text = utt.text
         trigger_kind = utt.trigger_kind
+        source = getattr(utt, "source", "vosk")
         log(f"[asr] ({utt.duration:.2f}s rms={utt.rms_avg:.0f}/{utt.rms_peak:.0f}) "
-            f"raw={utt.raw_text!r} norm={text!r} partial_trigger={trigger_kind}")
+            f"raw={utt.raw_text!r} norm={text!r} partial_trigger={trigger_kind} source={source}")
         if not text:
             if trigger_kind:
                 self.force_volume_restore()
             return
+        fixed_text = self.correct_asr_command(text)
+        if fixed_text != text:
+            log(f"[asr-fix] {text!r} -> {fixed_text!r}")
+            text = fixed_text
+        pending_kind = None
+        if source == "cloud_asr":
+            pending = self.pending_cloud_utterance
+            if pending and time.time() - pending["ts"] <= self.cloud_asr_primary_timeout_s:
+                pending_kind = pending["kind"]
+            if pending:
+                log(f"[cloud-asr] cloud final overrides pending local trigger ({pending['kind']})")
+            self.pending_cloud_utterance = None
+            self.last_cloud_asr_handled_ts = time.time()
         followup = self.current_followup
         info = self.analyze_command(text, self.ai_mode, followup)
         final_kind, rem = info if info else (None, text)
-        if (getattr(utt, "source", "vosk") != "cloud_asr"
+        if pending_kind and final_kind == "cloud_query":
+            log(f"[cloud-asr] keeping pending intent {pending_kind} for {text!r}")
+            final_kind, rem = pending_kind, text
+        if (source != "cloud_asr"
                 and final_kind in ("please", "agent_task", "enter_ai", "exit_ai", "ai_query")):
+            if self._defer_local_utterance(text, final_kind, rem, trigger_kind, allow_defer, source):
+                return
             self.recent_vosk_triggers.append((text, time.time()))
 
         # Mode switches
@@ -2232,7 +2967,7 @@ class HybridAssistant:
 
         if final_kind == "wake_only":
             self.followup_until = time.time() + (6.0 if self.ai_mode else 5.0)
-            if self.ai_mode and trigger_kind:
+            if self.ai_mode and trigger_kind and not self.cloud_asr_primary:
                 # Keep the cloud muted while waiting for the actual query after wake.
                 self.cloud_suppressed = True
                 log("[trigger] AI mode wake; listening for follow-up")
@@ -2250,6 +2985,10 @@ class HybridAssistant:
             query = self.extract_query(rem)
             if not query:
                 self.force_volume_restore()
+                return
+            direct_reply = self.handle_ha_direct_query(query)
+            if direct_reply is not None:
+                self.speak_reply(direct_reply)
                 return
             log(f"[llm-route] kind={final_kind} query={query!r} ai_mode={self.ai_mode}")
             self.answer_query(query)
@@ -2282,6 +3021,9 @@ class HybridAssistant:
         # No wake word / no follow-up: ignore as user command.  If we are
         # waiting for a cloud reply, this may be the speaker's own TTS echo.
         if trigger_kind:
+            if trigger_kind in ("agent_task", "please", "ai_query"):
+                if self._defer_local_utterance(text, trigger_kind, text, trigger_kind, allow_defer, source):
+                    return
             # Partial woke us up (e.g. 请) but Vosk final lost the wake word.
             if trigger_kind == "agent_task":
                 task = self.extract_agent_task(text)
@@ -2318,6 +3060,10 @@ class HybridAssistant:
         if not query:
             log("[cloud-fallback] failure detected but no captured user query; ignoring")
             return
+        fixed_query = self.correct_asr_command(query)
+        if fixed_query != query:
+            log(f"[asr-fix] cloud fallback {query!r} -> {fixed_query!r}")
+            query = fixed_query
         log(f"[cloud-fallback] reason={reason} query={query!r}")
         self.awaiting_cloud_until = 0.0
         if tts_text and tts_start:
@@ -2326,6 +3072,10 @@ class HybridAssistant:
             if remain > 0:
                 # Let the cloud's apology finish naturally before speaking.
                 self.sleep_draining(remain)
+        direct_reply = self.handle_ha_direct_query(query)
+        if direct_reply is not None:
+            self.speak_reply(direct_reply)
+            return
         self.answer_query(query)
 
     # ---------- agent dispatcher bridge ----------
@@ -2450,21 +3200,26 @@ class HybridAssistant:
         vosk.SetLogLevel(-1)
         log(f"[vosk] loading model from {model_path}")
         self.model = vosk.Model(model_path)
+        vad_threshold = float(self.cfg.get("vad_threshold", 60.0))
+        vad_noise_margin = float(self.cfg.get("vad_noise_margin", 18.0))
         self.vad = StreamingVAD(
             self.model,
             on_partial=self.on_partial,
-            threshold=float(self.cfg.get("vad_threshold", 60.0)),
+            threshold=vad_threshold,
             vosk_gain=self.preprocessor.vosk_gain,
+            noise_margin=vad_noise_margin,
         )
         pre = self.audio_pre_cfg
         if self.preprocessor.enabled:
             log(
                 f"[audio-prep] highpass={pre.get('highpass_hz', 80.0)}Hz "
                 f"notch={pre.get('notch_hz', 3430.0)}Hz Q={pre.get('notch_q', 10.0)} "
-                f"vosk_gain={self.preprocessor.vosk_gain:.1f}"
+                f"vosk_gain={self.preprocessor.vosk_gain:.1f} "
+                f"vad_threshold={vad_threshold:.1f} noise_margin={vad_noise_margin:.1f}"
             )
         else:
             log("[audio-prep] disabled")
+            log(f"[vad] threshold={vad_threshold:.1f} noise_margin={vad_noise_margin:.1f}")
         self.start_capture()
         self.set_volume(self.volume_current)
         log("[assistant] hybrid listener ready")
@@ -2479,6 +3234,7 @@ class HybridAssistant:
                 break
 
             now = time.time()
+            self.ensure_console()
             self.check_control_requests()
             # Restore volume if an AI wake-only follow-up timed out.
             if self.followup_until and now > self.followup_until:
@@ -2518,12 +3274,14 @@ class HybridAssistant:
                     break
                 self.poll_cloud_logs()
                 self.poll_cloud_asr()
+                self.check_pending_cloud_utterance()
                 self.poll_agent_task()
                 continue
 
             # Poll cloud logs between frames as well (every ~0.25s while awaiting).
             self.poll_cloud_logs()
             self.poll_cloud_asr()
+            self.check_pending_cloud_utterance()
             self.poll_agent_task()
 
             if not self.vad.in_speech:

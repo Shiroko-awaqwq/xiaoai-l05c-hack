@@ -1,4 +1,4 @@
-# 混合语音助手：保留小米云日常问答 + 前缀“请”/AI 模式走 DeepSeek（流式 + 联网 + 派发 Claude）
+# 混合语音助手：保留小米云日常问答 + 前缀“请”/AI 模式走 DeepSeek（流式 + 联网 + HA 智能家居 + 派发 Claude）
 
 在已打补丁 3/4（开机 `telnetd`、封堵 OTA、永久省 3 个任务槽）的 L05C 上，
 `scripts/l05c_hybrid_assistant.py` 在常开 PC 上运行，把**日常问答继续交给原厂小米云**，
@@ -42,6 +42,19 @@ Claude Desktop Code 会话，并把 Claude 的最终文字回复用音箱读出�
   与 `fetch_url(url)`。搜索默认直连 Bing HTML，失败时走 `web.proxy` 配置的本地代理（如
   `http://127.0.0.1:7897`），再尝试 DuckDuckGo HTML；`fetch_url` 只允许 `http/https`，会剥离 HTML 标签、
   去除脚本/样式并截断到 `fetch_max_chars` 字。
+- Home Assistant 智能家居控制（`ha_control.enabled`，配置了 `ha` 地址/token 时默认开启）：
+  DeepSeek 可以调用 `ha_list_entities(query,domain,limit)` 搜索实体和当前状态，再调用
+  `ha_call_service(domain,service,entity_id,service_data)` 控制允许的设备（灯、开关、风扇、空调、电视、
+  场景、input_boolean、加湿器等）。例如“小爱同学，请把 Shiroko的空调温度调到 26 度”、
+  “小爱同学，空调现在多少度”“小爱同学，打开客厅的灯”，或 AI 模式下“把电视声音调小一点”。
+  常见智能家居查询/控制句会直接本地接管，不必等小爱云端回复“没有发现设备”；同时云端返回“没有发现可以操作的”
+  等失败话术时仍会兜底转给 DeepSeek。默认对锁、警报、摄像头、脚本、shell 等危险域拒绝控制；
+  支持 `entity_aliases` 给设备起语音别名，`trigger_patterns` 可覆盖直连接管的正则列表。
+- 本地空调快路径（不调用模型）：如果 `entity_aliases` 里配置了“空调”指向本地 `climate.*` 实体，简单空调句
+  （“查询一下空调现在多少度”“空调什么模式”“空调开着吗”“关闭空调/关空调”“打开空调/开空调”
+  “把空调温度调到 26 度”“空调切换到制热/除湿/送风/自动模式”）会直接读取 HA 状态或调用
+  `climate.turn_on/turn_off/set_temperature/set_hvac_mode` 并朗读结果，全程不经过 DeepSeek、没有模型延迟。
+  温度范围按实体的 `min_temp`/`max_temp` 校验；其他设备、带“549”等其他人设备或复杂表述仍交给模型。
 - 派发 Claude：口令解析兼容 Vosk 常见误识别（例如 `agent` 被识别成“的已经”“的一针”“俐珍”“例真”、“派发”被识别成“开发/派法/位置”等），
   以及“小爱同鞋/童鞋/同雪”这类唤醒词误识别；
   并会剥掉多余的“帮我/看一下/整理”等前缀之前的噪声。发出语音任务后先朗读确认语（`agent.ack`），
@@ -59,8 +72,10 @@ L05C 麦克风 3ch PCM → wifi_recorder / uorb_wifi_recorder → TCP 19000 → 
       ② 同一会话执行 aivsproxy soundBoxCtl 24 &（后台“退出小爱”，约 60ms 返回）
   → 恢复媒体音量到配置值（默认 5）
   → 整句 Vosk 结果 →
+      ├─ 简单空调查询/控制（本地快路径）：直接读 HA 状态或调用 climate 服务并朗读，不经过 DeepSeek
       ├─ 普通“请”/AI 模式：DeepSeek chat/completions（stream=true, deepseek-flash）
       │     → 需要时 model 调用 web_search / fetch_url（最多 web.max_tool_rounds 轮）
+      │     → 智能家居控制：ha_list_entities 搜索实体 → ha_call_service 调 HA REST API
       │     → 文本增量按句分块 → Home Assistant notify.send_message 调“播放文本”实体
       └─ “把任务派发给 agent”：发现活跃 Claude Code 会话的命名管道与 token
             → 发送 auth + 带 <cross-session-message from-mode="bypass"> 的 user 帧
@@ -73,9 +88,9 @@ L05C 麦克风 3ch PCM → wifi_recorder / uorb_wifi_recorder → TCP 19000 → 
   但云端对话暂停/退出立即生效，日志中可见 `playCtrl.cmd=Pause`、`mibrain_tts` abandon。
 - NSH 支持行尾 `&` 后台执行；`aivsproxy soundBoxCtl 24 &` 约 0.06 秒就把 `ap>` 提示符还给
   主会话，所以声音采集循环不会被阻塞，同一会话还能马上恢复音量、读日志。
-- **不要为打断另开 telnet 会话**。音箱 `MAX_TASKS=128`，稳态语音服务启动后仅剩约 6–8 个空闲槽；
-  每个 telnet 会话/后台 app 都占槽位，多开几个就可能把任务表打满，导致新 telnet 会话拿不到 shell，
-  甚至 `telnetd` 退出（只能断电重启）。
+- **不要为打断另开 telnet 会话**。打完 256 任务槽补丁后稳态仍有约 130 个空闲槽
+  （`ps` 约 123 行，`free ≈ 133`）；但每个 telnet 会话/后台 app 仍各占槽位，建议复用助手单会话，
+  避免多开 telnet 干扰采集或让 `telnetd` 过载。
 - 启动时脚本只回收两个确定安全的小任务组：`mico_memory_monitor`（含 manager 线程，2 槽）与
   `mico_ir_agent`（含 `ir_work`，2 槽），并在主循环每 30 秒复查/补回收一次。
   **不要 kill `mico_aivs` 组里的任何线程（如 `TrackHelper`）**：NuttX 下会连带整个语音服务进程组退出，
@@ -124,7 +139,8 @@ cp config/hybrid_config.example.json config/hybrid_config.json
 - `vosk_model`：Vosk 小中文模型目录（见 [local-voice-assistant.md](local-voice-assistant.md)）。
 - `vad_threshold`：VAD 能量下限，默认 `60`。实测音箱麦克风空闲底噪 RMS 中位数约 24、99 分位约 64，
   云端 TTS 回放可达数千；但真人在房间里的说话声可能只有几十到两百，之前默认 `120` 会漏掉真人命令。
-  当前阈值取 `max(vad_threshold, noise_floor*1.8, noise_floor+35)`，每次识别日志会打印 `rms=平均/峰值`
+  当前阈值取 `max(vad_threshold, noise_floor*1.8, noise_floor+vad_noise_margin)`；
+  `vad_noise_margin` 默认 `18`，本地 Vosk 漏触发较多时可降到 `35` 阈值并保持该余量，每次识别日志会打印 `rms=平均/峰值`
   便于按实际环境微调；如果环境噪声频繁触发空识别可适当调高。
 - `llm`：DeepSeek OpenAI 兼容接口，`base_url` 为 `https://api.deepseek.com`，
   `model` 为 `deepseek-flash`，`thinking` 为 `disabled`；`api_key` 填 DeepSeek 平台 Key。
@@ -137,15 +153,38 @@ cp config/hybrid_config.example.json config/hybrid_config.json
   `ack` / `timeout_reply` 是派发成功和超时时的朗读文本。需要本机安装 Node.js。
 - `ha`：Home Assistant 地址、长期访问令牌（在 HA 个人资料页创建）、`notify_entity`（播放文本实体，
   可在 HA 开发者工具里按“播放文本”搜索对应 `notify.*` 实体）。
+- `ha_control`：Home Assistant 智能家居语音控制。`enabled`（配置了 `ha.url`/`ha.token` 时默认 `true`）；
+  `timeout` HA REST 超时秒数（默认 10）；`cache_ttl_s` `/api/states` 缓存秒数（默认 15）；
+  `max_tool_rounds` 模型工具循环上限（与 `web.max_tool_rounds` 取较大值，默认 4）；
+  `allow_domains` 允许控制的域，默认 `light/switch/fan/climate/media_player/scene/input_boolean/humidifier`；
+  `deny_domains` 强制拒绝的域，默认包含 `lock/alarm_control_panel/camera/vacuum/automation/script/
+  shell_command/rest_command/notify/command_line/telegram/button/remote/number/select/text` 等；
+  `allowed_entities` 可填实体白名单（为空则不限，只要域在允许列表）；`allowed_services` 可按域覆盖
+  允许的服务列表（不填用内置安全列表）；`entity_aliases` 把中文别名映射到 entity_id，例如
+  `{"客厅空调": "climate.living_room", "客厅灯": "light.living_room"}`；`trigger_patterns` 可选，
+  覆盖“查询/打开/关闭/调到 + 空调/灯/电视/加湿器/湿度”等无需“请”也直接走本地助手的正则列表。
+  默认安全策略下，锁、警报器、车库/摄像头、脚本等不会被大模型控制；如需放开必须显式修改配置。
+  语音控制示例：“小爱同学，请把 Shiroko的空调温度调到 26 度”“小爱同学，请把客厅灯关掉”，
+  或在 AI 模式下直接说“空调现在多少度”“把电视音量调到 20”。模型会先搜索实体、确认 entity_id 再执行；
+  同名设备有多个时会先询问，找不到或不允许时会如实说明。若 `entity_aliases` 配置了“空调”，
+  简单空调句会走不调用模型的本地快路径（见上）；配置示例：
+  `"entity_aliases": {"空调": "climate.211106241781973_climate"}`。
 - `bot` / `master` / `room` / `system_template`：仿 MiGPT 的人格模板，支持
   `{{botName}} {{botProfile}} {{masterName}} {{masterProfile}} {{roomName}} {{roomIntroduction}} {{time}} {{shortTermMemory}} {{longTermMemory}}`。
-- `cloud_failure_patterns`：云端回答不可用时 `event.log` 中 TTS 文本的正则列表；命中后走 DeepSeek 兜底。
+- `cloud_failure_patterns`：云端回答不可用时 `event.log` 中 TTS 文本或麦克风回采到的失败话术的正则列表
+  （包含“没有发现可以操作的”“暂不支持该功能”等）；命中后优先尝试本地空调查询/控制快路径，否则走 DeepSeek 兜底。
+  云端 ASR 把“空调”误识别成“酷狗/空掉/空条”等常见同音词时会在路由前自动纠正（日志 `[asr-fix]`）。
 - `audio_preprocess`：麦克风原始流预处理。`enabled` 开关；`highpass_hz`（默认 80 Hz）去除低频隆隆声；
   `notch_hz` / `notch_q`（默认 3430 Hz / 10）压掉实测固定干扰；`vosk_gain`（默认 6）用于补偿原始 ADC 电平偏低，
   超幅部分限幅到 ±30000。VAD 阈值仍按滤波后的原始电平计算。
 - `cloud_asr_poll_s` / `cloud_asr_idle_poll_s`：轮询 `instruction.log` 云 ASR 结果的间隔。
   说话/唤醒监听中按 `cloud_asr_poll_s`（默认 0.5 秒）轮询，空闲时降到 `cloud_asr_idle_poll_s`（默认 3 秒），
   减少长时间运行对音箱 NSH 的占用；`cloud_asr_poll_s` 设 `0` 可完全关闭兜底。
+- `cloud_asr_primary`：设为 `true` 时优先使用小米云端 ASR 的最终文本做命令识别：本地 Vosk 命中“请/智能家居/
+  AI 模式/派发”等触发后不再立刻打断云端，而是等 `instruction.log` 的云端最终结果（自动纠错后路由）；默认最多等
+  `cloud_asr_primary_timeout_s`（6 秒），超时才回退本地 Vosk 文本。说话/VAD 活动期间仍按 `cloud_asr_poll_s=0.5`
+  及时读取云端结果；空闲轮询建议保持 `cloud_asr_idle_poll_s` 2–3 秒，避免频繁 `cat` 占用音箱任务槽。
+  telnet 断开时会自动把控制台置空并在主循环重连（每 2 秒尝试一次）。
 - `cloud_listen_timeout_s`：云唤醒后若停在“听取语音”状态超过该秒数且没有新识别文本、最终识别后云回答也没有开始
   （既无 `StartAnswer` 也无 `Finish`，默认 10 秒），助手会发送一次 `aivsproxy soundBoxCtl 24 &` 退出卡住的云对话，
   让表情/灯效回到待机。也可以在 PC 上创建 `data/exit_dialog.request` 手动触发一次退出（走现有单 telnet 会话），
@@ -165,7 +204,7 @@ uv run --no-project --with vosk python scripts/l05c_hybrid_assistant.py \
 常用调试参数：
 
 ```bash
---test-llm "你好"         # 只测试 DeepSeek 人格回复
+--test-llm "你好"         # 只测试 DeepSeek 人格回复（也会走联网/HA 工具循环，可用来测只读查询）
 --show-system             # 打印渲染后的系统提示词
 --fresh-state             # 忽略已保存的 ai_mode / 历史
 --volume 0                # 静音测试（结束时请恢复配置音量 5）
@@ -232,10 +271,11 @@ while ($true) {
   音箱只能重启恢复。
 - **打断没生效**：`aivsproxy soundBoxCtl 24` 前台执行会阻塞 ~8 秒；务必带 `&` 且只用一个 telnet 会话。
   可 `cat /tmp/aivs/event.log` 确认出现 `query:"退出小爱"` / `PlaybackState`。
-- **环境噪声误触发**：适当调大 `vad_threshold`（如 80–100），结合日志里的 `rms=平均/峰值` 判断；
-  太低会频繁产生空 Vosk 识别段，太高会漏掉较轻柔的真人语音。
+- **环境噪声误触发**：适当调大 `vad_threshold`（如 80–100）或 `vad_noise_margin`（如 22–28），
+  结合日志里的 `rms=平均/峰值` 判断；太低会频繁产生空 Vosk 识别段，太高会漏掉较轻柔的真人语音。
 - **真人的命令没进日志**：查看 `[asr]` 行是否出现；完全没有出现说明说话音量低于当前 VAD 阈值，
-  按实际 `rms` 调低 `vad_threshold`。Vosk 对短唤醒词或小声可能漏词，尽量靠近音箱清楚说。
+  按实际 `rms` 调低 `vad_threshold`（如 35–45）或 `vad_noise_margin`（如 15–18）。
+  Vosk 对短唤醒词或小声可能漏词；云端 ASR 结果会经 `[asr-fix]` 纠正常见误识别后继续走本地快路径。
 - **`aivsproxy micset off` 不可用**：关闭麦克风同时会让 `wifi_recorder` 流异常，不能用来静音云端。
 - **不要依赖 HA `media_player` 状态判断是否在播放**：小米 Home 集成里该实体状态会滞后。
 - **派发提示“没连上 Claude 会话”/没有反应**：确认 Claude Desktop 正在运行、目标会话不是“空闲关闭”状态，

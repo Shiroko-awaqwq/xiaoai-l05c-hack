@@ -33,6 +33,7 @@
 | 纯 WiFi 实时抓取三通道麦克风 PCM | ✅ | `wifi_recorder` + `uorb_wifi_recorder` → TCP → PC，16 kHz / s16le / 3ch |
 | 本地语音助手闭环（VAD / 离线 ASR / TTS / 音箱播放） | ✅ | `scripts/l05c_voice_assistant.py`：Vosk 中文离线模型 + 唤醒词 + SAPI TTS + `aivsproxy lplayer` / `MSTC_WAVPlay` 回放 |
 | 混合助手：保留小米云日常问答 + “请”/AI 模式走 DeepSeek | ✅ | `scripts/l05c_hybrid_assistant.py`：本地流式 ASR 前缀触发、单会话 `volume 0` + `soundBoxCtl 24 &` 本地打断、云端失败兜底、HA 播放文本 TTS、MiGPT 风格人格；支持 DeepSeek 流式分句朗读、`web_search`/`fetch_url` 联网工具，以及说“把任务派发给 agent”把语音任务注入本机 Claude Desktop Code 会话并读回结果 |
+| 语音控制 Home Assistant 智能家居 | ✅ | 混合助手新增 `ha_list_entities` / `ha_call_service` 工具：说“查询一下空调现在多少度”“关闭空调”“把电视音量调到 20”，DeepSeek 先搜索实体再调用 HA REST API；默认只允许灯/开关/风扇/空调/电视/场景等安全域，锁/警报/脚本等默认拒绝。简单空调查询/开关/调温/切模式支持本地快路径，配置“空调”别名后直接调用 HA，不经过模型 |
 | 本地大语言模型 | 🚧 | 不内置模型；助手支持 `--llm-url` 接入任意 OpenAI 兼容本地服务（Ollama / LM Studio / llama.cpp）；混合助手默认接入 DeepSeek 兼容接口 |
 
 > 备注：补丁 2 关闭了 `mico_ota` 的 rcS 自启动，但 `mico_aivs` 在语音确认升级提示（`upgrade_now.opus`）后还有一条手动升级调用路径。补丁 4 把两条路径共同调用的 `upgrade_proxy_send_check_start`（VA `0x2C16B1A8`）入口改为直接返回 0，已将该残余路径一并封堵。详见 [docs/patches.md](docs/patches.md#4-持久释放任务槽并封堵手动-ota-残余路径)。

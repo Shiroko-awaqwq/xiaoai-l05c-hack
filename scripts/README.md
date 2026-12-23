@@ -194,7 +194,7 @@ uv run --no-project --with vosk python scripts/l05c_voice_assistant.py \
 
 详细说明见 [../docs/local-voice-assistant.md](../docs/local-voice-assistant.md)。
 
-### `l05c_hybrid_assistant.py` — 混合助手（小米云日常 + 请/AI 模式 DeepSeek + 流式/联网/派发 Claude）
+### `l05c_hybrid_assistant.py` — 混合助手（小米云日常 + 请/AI 模式 DeepSeek + 流式/联网/HA 智能家居/派发 Claude）
 
 ```bash
 cp config/hybrid_config.example.json config/hybrid_config.json   # 填入 DeepSeek Key、HA Token/实体
@@ -202,8 +202,9 @@ uv run --no-project --with vosk python scripts/l05c_hybrid_assistant.py \
   --config config/hybrid_config.json
 ```
 
-- 日常“小爱同学，现在几点”完全不拦截，继续走原厂小米云；只有唤醒后以“请”开头、问身份/主人（如“我叫什么名字/你是谁”）、说“进入AI模式/退出AI模式”，以及云端返回“不会回答/网络问题”等失败话术时才调用 DeepSeek。
+- 日常“小爱同学，现在几点”完全不拦截，继续走原厂小米云；唤醒后以“请”开头、常见智能家居查询/控制句（如“查询一下空调现在多少度”“关闭空调”“打开客厅灯”“把电视音量调到 20”）、问身份/主人（如“我叫什么名字/你是谁”）、说“进入AI模式/退出AI模式”，以及云端返回“不会回答/网络问题/没有发现可以操作的设备/暂不支持该功能”等失败话术时才走本地或 DeepSeek 处理。云端 ASR 把“空调”误听成“酷狗/空掉/空条”等常见同音词时会自动纠正（`[asr-fix]`），再进入本地空调快路径；VAD 灵敏度和 `cloud_failure_patterns` 均可配置。配置 `cloud_asr_primary: true` 后可优先采用小米云端最终 ASR 文本识别命令，本地 Vosk 只作超时兜底。
 - DeepSeek 走 SSE 流式返回（`llm.stream`），按句号/问号等分句后依次交给 HA 播放文本，边生成边读；`web.enabled` 打开后模型可自动调用 `web_search`（Bing HTML 直连，失败时网站/代理兜底）和 `fetch_url` 抓取正文回答实时问题。
+- Home Assistant 智能家居控制：`ha_control`（默认在配置了 `ha.url`/`ha.token` 时启用）让模型调用 `ha_list_entities` 搜索实体状态，再调用 `ha_call_service` 控制允许的设备，如“小爱同学，请把 Shiroko的空调温度调到 26 度”“把电视音量调到 20”或 AI 模式下问“空调现在多少度”。默认只允许 `light/switch/fan/climate/media_player/scene/input_boolean/humidifier`，`lock/alarm_control_panel/camera/script/shell_command` 等危险域默认拒绝；可用 `entity_aliases` 配中文别名、`allowed_entities` 限制白名单。若 `entity_aliases` 把“空调”映射到本地 `climate.*`，简单空调查询/开关/调温/模式切换会走本地快路径直接调用 HA，完全不经过 DeepSeek（`[ha-direct]` 日志）；复杂句和其他设备仍由模型处理。
 - 说“小爱同学，请把任务派发给 agent，帮我查一下……”（或“让 agent 帮我……”“把任务转交给 Claude……”）时，脚本通过本机 Claude Code 会话的命名管道把任务消息注入当前 Claude Desktop Code 会话，轮询 JSONL 转录拿到最终回复后分句朗读。Vosk 把 `agent` 识别成“的已经/的一针/俐珍”等也做了兼容。
 - 派发桥依赖 Node.js 连接 Windows 命名管道；目标会话需是 `interactive`/`claude-desktop-3p` 且处于 bypass 权限类（否则 Claude Code 会把跨会话消息挂起等待批准）。配置 `agent.session_id` 可固定目标会话，留空则按 `agent.cwd` 或最新活跃 Desktop 会话选择。
 - 打断只用**单个 telnet 会话**：`aivsproxy volume 0` + `aivsproxy soundBoxCtl 24 &`（尾部 `&` 让 NSH 约 60 ms 返回，后台“退出小爱”查询约 8 秒，不阻塞采集）。回复通过 Home Assistant 的 `notify.send_message` 调小米音箱“播放文本”TTS。

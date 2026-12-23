@@ -29,6 +29,27 @@
     "token": "YOUR_HOME_ASSISTANT_LONG_LIVED_TOKEN",
     "notify_entity": "notify.xiaomi_cn_YOUR_UID_YOUR_DEVICE_play_text_a_5_3"
   },
+  "ha_control": {
+    "enabled": true,
+    "timeout": 10,
+    "cache_ttl_s": 15,
+    "max_tool_rounds": 4,
+    "allow_domains": [
+      "light", "switch", "fan", "climate", "media_player",
+      "scene", "input_boolean", "humidifier"
+    ],
+    "deny_domains": [
+      "lock", "alarm_control_panel", "camera", "vacuum", "automation",
+      "script", "shell_command", "rest_command", "notify", "command_line",
+      "telegram", "button", "input_button", "remote", "number", "select", "text"
+    ],
+    "allowed_entities": [],
+    "allowed_services": {},
+    "entity_aliases": {
+      "客厅灯": "light.living_room",
+      "客厅空调": "climate.living_room"
+    }
+  },
   "bot": {
     "name": "Miyu",
     "profile": "中文名叫米悠，是住在 Shiroko 家里的数字生命。嘴上偶尔有点小毒舌，心却软，做事靠谱，喜欢观察主人折腾各种设备。"
@@ -65,11 +86,19 @@
     "不太明白",
     "不知道该怎么回答",
     "这个问题.{0,6}(有点难|难住|不会|无法|回答不了)",
-    "网络.{0,4}(有点|好像|不太|出了).{0,6}问题"
+    "网络.{0,4}(有点|好像|不太|出了).{0,6}问题",
+    "没有发现可以操作的",
+    "没有找到可以操作的",
+    "未找到可以操作的",
+    "暂不支持该功能",
+    "暂不支持此功能",
+    "不支持该功能",
+    "这个功能暂不支持"
   ],
   "state_file": "data/hybrid_state.json",
   "log_file": "logs/hybrid_assistant.log",
   "vad_threshold": 60.0,
+  "vad_noise_margin": 18.0,
   "web": {
     "enabled": true,
     "proxy": "",
@@ -96,5 +125,7 @@
   },
   "cloud_asr_poll_s": 0.5,
   "cloud_asr_idle_poll_s": 3.0,
+  "cloud_asr_primary": false,
+  "cloud_asr_primary_timeout_s": 6.0,
   "cloud_listen_timeout_s": 10.0
 }
