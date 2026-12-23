@@ -26,13 +26,24 @@ Claude Desktop Code 会话，并把 Claude 的最终文字回复用音箱读出�
 - 人格仿照 MiGPT 的 `bot / master / room / systemTemplate` 配置风格，在线 Miyu（未有/米悠）
   legacy 人设改写：名字 Miyu / 米悠，主人 Shiroko，略毒舌但靠谱，不用 emoji、不角色扮演。
 - 可用 `--show-system` 查看渲染后的人格提示词，`--test-llm "你好"` 单独测模型。
+- 询问身份/主人（如“小爱同学，我叫什么名字”“你是谁”“你主人是谁”）即使没有“请”也会路由到 DeepSeek，
+  由 Miyu 人设按 `{{masterName}}`（Shiroko）回答，不再交给不知道用户名字的小米云。
+- 云 ASR 兜底：脚本在说话/唤醒监听中默认每 0.5 秒、空闲每 3 秒读取一次 `/tmp/aivs/instruction.log`，把新一轮对话的
+  `RecognizeResult` 最终文本交给同一套命令分析（不要求文本里再出现唤醒词）。Vosk 用于边说边提前
+  本地打断；云 ASR 最终文本用于补齐真人小声/Vosk 漏识别；如果最近 20 秒内本地 Vosk 已触发过近似命令，
+  会跳过云 ASR 重复项，避免重复派发。
+- 麦克风预处理（`audio_preprocess`）：L05C 的 `media_pcm16_3ch` 是未经 AGC 的原始 ADC 数据，实测语音 RMS 常只有
+  60～160，且带有约 3.43 kHz 固定窄带干扰。脚本在降混前分别对 ch1/ch2 做 80 Hz 高通和 3.43 kHz 陷波，
+  平均后再给 Vosk 输入乘一个固定增益（默认 6 倍并限幅到 ±30000）；VAD 仍使用滤波后的原始电平标定，
+  避免阈值失真。设置 `enabled=false` 可恢复原始直通。
 - 流式回复（`llm.stream=true`）：DeepSeek SSE 的文本增量按 `。！？；…` 或达到 `stream_chunk_chars` 个字切块，
   每块立即调用 HA 播放文本，读完一块再发下一块，首字响应更快；工具调用轮次不朗读过程解说。
 - 联网（`web.enabled=true`）：给 DeepSeek 提供 OpenAI 兼容 `tools`，包括 `web_search(query,max_results)`
   与 `fetch_url(url)`。搜索默认直连 Bing HTML，失败时走 `web.proxy` 配置的本地代理（如
   `http://127.0.0.1:7897`），再尝试 DuckDuckGo HTML；`fetch_url` 只允许 `http/https`，会剥离 HTML 标签、
   去除脚本/样式并截断到 `fetch_max_chars` 字。
-- 派发 Claude：口令解析兼容 Vosk 常见误识别（例如 `agent` 被识别成“的已经”“的一针”“俐珍”“例真”等），
+- 派发 Claude：口令解析兼容 Vosk 常见误识别（例如 `agent` 被识别成“的已经”“的一针”“俐珍”“例真”、“派发”被识别成“开发/派法/位置”等），
+  以及“小爱同鞋/童鞋/同雪”这类唤醒词误识别；
   并会剥掉多余的“帮我/看一下/整理”等前缀之前的噪声。发出语音任务后先朗读确认语（`agent.ack`），
   等待目标会话在转录里出现最终 `end_turn` 回复（默认最多 300 秒，超时读 `agent.timeout_reply`）。
 
@@ -40,8 +51,10 @@ Claude Desktop Code 会话，并把 Claude 的最终文字回复用音箱读出�
 
 ```text
 L05C 麦克风 3ch PCM → wifi_recorder / uorb_wifi_recorder → TCP 19000 → PC
-  → 3ch 转单声道（ch1/ch2 平均）→ 能量 VAD（默认阈值 120）→ 流式 Vosk 中文 ASR
-  → 识别到“小爱同学请…” / “进入AI模式” / AI 模式内的唤醒词时：
+  → 3ch 转单声道（ch1/ch2 平均）→ 能量 VAD（默认阈值 60，随底噪自适应，日志含 rms 诊断）→ 流式 Vosk 中文 ASR
+  → 同时轮询音箱 /tmp/aivs/instruction.log 的云 ASR RecognizeResult 最终文本作为兜底
+    （云 ASR 有波束成形/AGC，对较轻柔的真人语音识别远好于原始麦克风 Vosk）
+  → 识别到“小爱同学请…” / 身份问题 / “进入AI模式” / 派发 agent / AI 模式内的唤醒词时：
       ① 同一 telnet 会话立即执行 aivsproxy volume 0（静音）
       ② 同一会话执行 aivsproxy soundBoxCtl 24 &（后台“退出小爱”，约 60ms 返回）
   → 恢复媒体音量到配置值（默认 5）
@@ -109,8 +122,10 @@ cp config/hybrid_config.example.json config/hybrid_config.json
 - `speaker_ip` / `pc_ip` / `audio_port`：音箱 IP、PC 局域网 IP、音频流回调端口（默认 19000）。
 - `volume`：正常对话/合成 reply 时恢复的媒体音量（夜测可临时 `--volume 0`）。
 - `vosk_model`：Vosk 小中文模型目录（见 [local-voice-assistant.md](local-voice-assistant.md)）。
-- `vad_threshold`：VAD 能量下限，默认 `120`。实测音箱麦克风空闲底噪 RMS 中位数约 24、99 分位约 64，
-  语音语句 RMS 多在数百以上；太小（旧默认 45）会被环境噪声频繁触发。
+- `vad_threshold`：VAD 能量下限，默认 `60`。实测音箱麦克风空闲底噪 RMS 中位数约 24、99 分位约 64，
+  云端 TTS 回放可达数千；但真人在房间里的说话声可能只有几十到两百，之前默认 `120` 会漏掉真人命令。
+  当前阈值取 `max(vad_threshold, noise_floor*1.8, noise_floor+35)`，每次识别日志会打印 `rms=平均/峰值`
+  便于按实际环境微调；如果环境噪声频繁触发空识别可适当调高。
 - `llm`：DeepSeek OpenAI 兼容接口，`base_url` 为 `https://api.deepseek.com`，
   `model` 为 `deepseek-flash`，`thinking` 为 `disabled`；`api_key` 填 DeepSeek 平台 Key。
   `stream`（默认 `true`）开启 SSE 流式分句朗读，`stream_chunk_chars` 控制无标点长句的切块上限（默认 36）。
@@ -125,6 +140,17 @@ cp config/hybrid_config.example.json config/hybrid_config.json
 - `bot` / `master` / `room` / `system_template`：仿 MiGPT 的人格模板，支持
   `{{botName}} {{botProfile}} {{masterName}} {{masterProfile}} {{roomName}} {{roomIntroduction}} {{time}} {{shortTermMemory}} {{longTermMemory}}`。
 - `cloud_failure_patterns`：云端回答不可用时 `event.log` 中 TTS 文本的正则列表；命中后走 DeepSeek 兜底。
+- `audio_preprocess`：麦克风原始流预处理。`enabled` 开关；`highpass_hz`（默认 80 Hz）去除低频隆隆声；
+  `notch_hz` / `notch_q`（默认 3430 Hz / 10）压掉实测固定干扰；`vosk_gain`（默认 6）用于补偿原始 ADC 电平偏低，
+  超幅部分限幅到 ±30000。VAD 阈值仍按滤波后的原始电平计算。
+- `cloud_asr_poll_s` / `cloud_asr_idle_poll_s`：轮询 `instruction.log` 云 ASR 结果的间隔。
+  说话/唤醒监听中按 `cloud_asr_poll_s`（默认 0.5 秒）轮询，空闲时降到 `cloud_asr_idle_poll_s`（默认 3 秒），
+  减少长时间运行对音箱 NSH 的占用；`cloud_asr_poll_s` 设 `0` 可完全关闭兜底。
+- `cloud_listen_timeout_s`：云唤醒后若停在“听取语音”状态超过该秒数且没有新识别文本、最终识别后云回答也没有开始
+  （既无 `StartAnswer` 也无 `Finish`，默认 10 秒），助手会发送一次 `aivsproxy soundBoxCtl 24 &` 退出卡住的云对话，
+  让表情/灯效回到待机。也可以在 PC 上创建 `data/exit_dialog.request` 手动触发一次退出（走现有单 telnet 会话），
+  创建 `data/diag.request` 会把 `/tmp/aivs` 文件列表和日志摘要写入运行日志，创建 `data/mic_dump.request`
+  会把当前 10 秒原始三通道 PCM 保存到 `logs/mic_dump_*.raw` 便于排查卡住状态和对比麦克风预处理效果。
 - `interrupt`：`soundbox_exit_index` 默认 24（“退出小爱”），一般不用改。
 - `state_file` / `log_file`：对话历史与运行日志路径，相对配置所在项目根目录解析。
 
@@ -206,7 +232,10 @@ while ($true) {
   音箱只能重启恢复。
 - **打断没生效**：`aivsproxy soundBoxCtl 24` 前台执行会阻塞 ~8 秒；务必带 `&` 且只用一个 telnet 会话。
   可 `cat /tmp/aivs/event.log` 确认出现 `query:"退出小爱"` / `PlaybackState`。
-- **环境噪声误触发**：调大 `vad_threshold`（如 150）；正常真人语音通常远高于此。
+- **环境噪声误触发**：适当调大 `vad_threshold`（如 80–100），结合日志里的 `rms=平均/峰值` 判断；
+  太低会频繁产生空 Vosk 识别段，太高会漏掉较轻柔的真人语音。
+- **真人的命令没进日志**：查看 `[asr]` 行是否出现；完全没有出现说明说话音量低于当前 VAD 阈值，
+  按实际 `rms` 调低 `vad_threshold`。Vosk 对短唤醒词或小声可能漏词，尽量靠近音箱清楚说。
 - **`aivsproxy micset off` 不可用**：关闭麦克风同时会让 `wifi_recorder` 流异常，不能用来静音云端。
 - **不要依赖 HA `media_player` 状态判断是否在播放**：小米 Home 集成里该实体状态会滞后。
 - **派发提示“没连上 Claude 会话”/没有反应**：确认 Claude Desktop 正在运行、目标会话不是“空闲关闭”状态，
