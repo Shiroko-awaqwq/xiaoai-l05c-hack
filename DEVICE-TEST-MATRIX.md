@@ -13,8 +13,9 @@
 | CLI `--latency-report` | 指向示例配置（无报告文件） | 输出 `{"error": "no latency report", ...}`，不崩溃 | ✅ |
 | 真机麦克风抓流 | `l05c_capture.py --seconds 5`（重启音箱后） | 434,612 字节 / 72,435 帧 / 4.53s / 96,000 B/s；ch0 rms=0.7，ch1 rms=29.8，ch2 rms=30.8 | ✅ |
 | 真机助手启动 | 常驻包装启动新代码 | `[audio] connected`、`[volume] media volume -> 35`、`[audio-prep] ... silence_ms=480 min_speech_ms=240`、`hybrid listener ready`、`[slots] used=123 free=133` | ✅ |
-| 真机 VAD/Vosk/延迟日志 | 助手运行期间自动产生 | `[asr] rid=bb0254166718 (1.62s rms=25/53) raw=''` + 单行 `[latency] {...}`（`vad_latency_ms=516.0`）；后续还产生 `vad_latency_ms=94.0/297.0` 样本 | ✅ |
-| 真机进程内存/线程 | 启动后与空闲约 2.5 分钟采样 | 启动瞬时 WS ~153 MB / 6 线程；空闲后 WS 78.6 MB / 3 线程（旧进程长时间空闲 65–79 MB / 2 线程） | 🟡 短时观测，长时待测 |
+| 真机 VAD/Vosk/延迟日志 | 助手运行期间自动产生 | `[asr] rid=bb0254166718 (1.62s rms=25/53) raw=''` + 单行 `[latency] {...}`（`vad_latency_ms=516.0`）；后续还产生 `vad_latency_ms=94.0/297.0/125.0` 等样本 | ✅ |
+| 真机 P50/P95 自动汇总 | 满 10 条请求后日志 | `[latency-summary] {"requests":10,...,"vad_latency_ms":{"p50":297.0,"p95":781.0,"min":94.0,"max":781.0,"mean":396.9}}`（均为 VAD 空识别样本，非真实人声端到端） | ✅ |
+| 真机进程内存/线程 | 启动后、约 2.5 分钟、约 4 分钟采样 | 启动瞬时 WS ~153 MB / 6 线程；空闲后稳定在 WS 78.6–79.0 MB / 3 线程（旧进程长时间空闲 65–79 MB / 2 线程） | 🟡 短时观测，长时待测 |
 | 真机异常复现与恢复 | 重启助手后 15 秒无 PCM → 重启音箱后恢复 | 新代码检测到 `total=0 bytes`；重启音箱后抓流与助手均恢复 | ✅（记录固件侧限制） |
 | 并发：音频生产者/消费者 | `test_concurrency.py` | 100 帧、有界队列 4，接收+剩余+丢弃=100 | 🟡 单元 |
 | 并发/soak：延迟统计 | `test_concurrency.py` | 2000 条样本，`max_samples=25`，文件 requests=2000，<5s | 🟡 单元 |

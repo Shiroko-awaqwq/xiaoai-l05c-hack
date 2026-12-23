@@ -78,7 +78,7 @@ python -m unittest discover -s tests -q      # Ran 44 tests ... OK
 - 本版本在真机上仅验证了启动、音频采集恢复（重启音箱后 5 秒采集 434,612 字节 / 72,435 帧 / 96,000 B/s）、VAD/ASR/延迟日志输出；真实人声的打断、停止、连续追问、HA 写入、DeepSeek 真实网络延迟与 Claude 派发仍需按 `DEVICE-TEST-MATRIX.md` 逐项验收。
 - 观察到一个固件侧问题：音箱 `wifi_recorder` TCP 连接建立后可能不再输出 PCM（重启助手无效，重启音箱后恢复）。助手现在只记录一次警告，不循环重启；若持续无数据请重启音箱。
 - 升级后新进程启动瞬时采样约 153 MB WS / 6 线程，空闲约 2.5 分钟后回落到 78.6 MB WS / 3 线程；旧进程长时间空闲约 65–79 MB / 2 线程，稳态水平接近，但仍需观察长时间运行是否增长。
-- 真实 DeepSeek 请求经代理的端到端延迟尚未测量，`Web Search` 实时性与 HA 状态校验时延仅通过本地 mock/单测验证。
+- 真实 DeepSeek 请求经代理的端到端延迟尚未测量；真机仅采集到 10 条 VAD 空识别样本的 `[latency-summary]`（P50=297ms / P95=781ms），不代表真实人声端到端延迟。`Web Search` 实时性与 HA 状态校验时延仅通过本地 mock/单测验证。
 - 固件/Flash/NuttX 补丁代码本版本未改动，也未在真机重新刷写验证。
 
 ### Upgrade Guide

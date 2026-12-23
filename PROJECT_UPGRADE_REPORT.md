@@ -95,7 +95,7 @@
 | VAD 最短语音 | 240 ms | 240 ms（可配置） | 代码/单测 | 行为保持，可调 |
 | 流式首块切分 | 句号/问号等边界，否则满 36 字 | 首块 16 字或软标点提前切分，后续 36 字 | 代码 + `test_voice_pipeline.py` | 首句更早进入 TTS；**首音毫秒数未测量** |
 | LLM HTTP 连接 | 每次请求新建 urllib opener/连接 | 默认 Keep-Alive 复用，连接失败重试一次 | `test_llm_client.py` 本地 HTTP：2 次请求 `connections_opened=1`、`server.connections=1` | 复用路径已验证；**真实 DeepSeek 延迟未测量** |
-| 延迟可观测性 | 无 request_id、无阶段耗时、无 P50/P95 | 13 阶段 monotonic 打点、`[latency]` JSON、每 10 条 P50/P95 摘要、报告文件、CLI | 单测 + 真机首次启动输出样本：`vad_latency_ms=516.0`（空识别样本，非真实人声基准） | 已具备按真实语音采集基线能力；**完整真实语音 P50/P95 未测量** |
+| 延迟可观测性 | 无 request_id、无阶段耗时、无 P50/P95 | 13 阶段 monotonic 打点、`[latency]` JSON、每 10 条 P50/P95 摘要、报告文件、CLI | 单测 + 真机日志：10 条 VAD 空识别样本 `vad_latency_ms` P50=297ms / P95=781ms / min=94ms / max=781ms；另有 516ms、125ms 单条样本 | 已具备按真实语音采集基线能力；**真实人声端到端 P50/P95 未测量** |
 | 音频队列丢弃 | 静默 `pass`，不可观测 | `dropped_frames` 计数 + 首次/每 250 帧日志 | 并发单测：100 帧有界队列 `received+remaining+dropped=100` | 可观测性提升 |
 | 抓流监听内存上限 | 无上限追加 chunks | 按采集秒数计算 `max_bytes` 上限 | 代码审查 + 抓流真机 5 秒成功 | 防止无限增长；未做超长抓流对比 |
 | 进程资源（真机） | 空闲 WS 65.2–79.4 MB，2 线程（旧代码，已运行数十分钟） | 启动瞬时 WS 153.1 MB / 6 线程；约 2.5 分钟空闲后 WS 78.6 MB / 3 线程 | PowerShell `Get-Process` 多次采样 | 启动峰值更高，稳态接近旧版；**长时间 ≥30 分钟未测量** |
@@ -136,7 +136,8 @@ ruff / pyright
 2. `l05c_capture.py --seconds 5`：434,612 字节 / 72,435 帧 / 4.53s / 96,000 B/s；ch0 rms=0.7，ch1 rms=29.8，ch2 rms=30.8。
 3. 新代码启动日志：`[audio] connected`、`[volume] media volume -> 35`、`silence_ms=480 min_speech_ms=240`、`hybrid listener ready`、`[slots] used=123 free=133`。
 4. 运行日志产生 `[asr] rid=bb0254166718`、`c5c001364f4d`、`2287fae1fb57` 等与对应 `[latency]` JSON（`vad_latency_ms` 样本 516.0 / 94.0 / 297.0 ms；均为 VAD 触发的空识别样本，不代表真人语音延迟）。
-5. 进程内存短时观测：启动瞬时 WS 153.1 MB / 6 线程，约 2.5 分钟后空闲 WS 78.6 MB / 3 线程。
+5. 进程内存短时观测：启动瞬时 WS 153.1 MB / 6 线程，约 2.5–4 分钟后空闲稳定在 WS 78.6–79.0 MB / 3 线程。
+6. 运行满 10 条请求后日志自动输出 `[latency-summary]`：`vad_latency_ms` P50=297.0ms、P95=781.0ms、min=94.0ms、max=781.0ms、mean=396.9ms（VAD 空识别样本，非真实人声端到端延迟）。
 
 ---
 
