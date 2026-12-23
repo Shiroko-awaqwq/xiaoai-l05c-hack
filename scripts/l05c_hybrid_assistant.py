@@ -40,6 +40,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -53,6 +54,8 @@ for _candidate in (SCRIPT_DIR.parent / "repo-public" / "scripts",):
         sys.path.insert(0, str(_candidate))
 
 from l05c_telnet import MAX_TASKS, TelnetConsole, ps_rows
+from l05c_latency import LatencyTracker, load_report as load_latency_report
+from l05c_llm_client import LLMClient, LLMHTTPError, iter_sse_json
 
 try:
     import vosk
@@ -65,6 +68,18 @@ SAMPLE_RATE = 16000
 PUNCT_RE = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’()（）\[\]【】<>《》~～·…\-—]+")
 MODE_ENTER_RE = re.compile(r"^(?:进入|开启|打开|切换到?)(?:ai|为爱|爱|艾|a爱|人工智能)?(?:模式|状态)")
 MODE_EXIT_RE = re.compile(r"^(?:退出|关闭|离开|结束)(?:ai|为爱|爱|艾|a爱|人工智能)?(?:模式|状态)")
+STOP_PLAYBACK_RE = re.compile(
+    r"^(?:停一下|停下来|停止播放|停止|停下|别说了|不要说了|别讲了|安静|闭嘴|够了|stop)(?:吧|啊|呀)?$",
+    re.I,
+)
+STRONG_WEB_NEED_RE = re.compile(
+    r"(?:今天|明天|后天|现在|实时|最新|最近|新闻|天气|气温|下雨|台风|汇率|股价|股票|基金|金价|"
+    r"油价|比分|赛程|比赛|价格|多少钱|版本|更新|发布|上市|官网|下载|搜索|搜一下|查一下|帮我查|"
+    r"查查|联网|网上|热搜|票房|航班|火车|限行|疫情|选举|政策)"
+)
+FOLLOWUP_CUE_RE = re.compile(
+    r"(?:^那|它|他|她|这个|那个|这种|继续|还有|然后|再说|展开|举个例子|相比|对比|为什么|怎么才能|怎么做|如何|再详细|更详细|具体|呢$)",
+)
 IDENTITY_QUERY_RE = re.compile(
     r"^(?:请问)?(?:"
     r"你(?:知道|记得|认不认识|认识)?(?:我(?:叫|是)?(?:什么|谁|啥|的名字)?|我的名字|我是谁)"
@@ -448,6 +463,9 @@ class AudioStream(threading.Thread):
         self.preprocess = preprocess
         self.error = None
         self.bytes_total = 0
+        self.dropped_frames = 0
+        self.last_data_ts = time.monotonic()
+        self.stall_timeout_s = 15.0
         self.dump_lock = threading.Lock()
         self.dump_fp = None
         self.dump_path = None
@@ -501,6 +519,7 @@ class AudioStream(threading.Thread):
                     self.error = "speaker closed audio stream"
                     break
                 self.bytes_total += len(data)
+                self.last_data_ts = time.monotonic()
                 self._write_dump(data)
                 buf.extend(data)
                 nframes = len(buf) // 6
@@ -528,7 +547,9 @@ class AudioStream(threading.Thread):
                     try:
                         self.queue.put_nowait(frame.tobytes())
                     except queue.Full:
-                        pass
+                        self.dropped_frames += 1
+                        if self.dropped_frames == 1 or self.dropped_frames % 250 == 0:
+                            log(f"[audio] queue full; dropped_frames={self.dropped_frames}")
         finally:
             with self.dump_lock:
                 if self.dump_fp is not None:
@@ -547,10 +568,11 @@ class AudioStream(threading.Thread):
 
 class Utterance:
     __slots__ = ("pcm", "raw_text", "text", "duration", "trigger_kind",
-                 "rms_avg", "rms_peak", "source")
+                 "rms_avg", "rms_peak", "source", "vad_latency_s", "asr_latency_s")
 
     def __init__(self, pcm, raw_text, text, duration, trigger_kind=None,
-                 rms_avg=0.0, rms_peak=0.0, source="vosk"):
+                 rms_avg=0.0, rms_peak=0.0, source="vosk",
+                 vad_latency_s=0.0, asr_latency_s=0.0):
         self.pcm = pcm
         self.raw_text = raw_text
         self.text = text
@@ -559,6 +581,8 @@ class Utterance:
         self.rms_avg = rms_avg
         self.rms_peak = rms_peak
         self.source = source
+        self.vad_latency_s = float(vad_latency_s or 0.0)
+        self.asr_latency_s = float(asr_latency_s or 0.0)
 
 
 class StreamingVAD:
@@ -579,6 +603,7 @@ class StreamingVAD:
         self.preroll = collections.deque(maxlen=max(1, preroll_ms // frame_ms))
         self.noise_floor = 18.0
         self.in_speech = False
+        self.last_speech_mono = time.monotonic()
         self.frames = []
         self.speech_frames = 0
         self.silence_count = 0
@@ -589,6 +614,7 @@ class StreamingVAD:
         self.rms_peak = 0.0
         self.rms_sum = 0.0
         self.rms_count = 0
+        self.last_speech_mono = time.monotonic()
 
     def threshold_now(self):
         # Keep just above the running room-noise floor; human speech through
@@ -653,6 +679,7 @@ class StreamingVAD:
                 self.preroll.clear()
                 self.speech_frames = 1
                 self.silence_count = 0
+                self.last_speech_mono = time.monotonic()
                 self.rms_peak = rms
                 self.rms_sum = rms
                 self.rms_count = 1
@@ -672,6 +699,7 @@ class StreamingVAD:
         if is_speech:
             self.speech_frames += 1
             self.silence_count = 0
+            self.last_speech_mono = time.monotonic()
         else:
             self.silence_count += 1
             self.noise_floor = 0.99 * self.noise_floor + 0.01 * max(5.0, min(rms, 100.0))
@@ -689,6 +717,7 @@ class StreamingVAD:
                 segments.append(tail)
             raw_text = " ".join(segments).strip()
             pcm = b"".join(self.frames)
+            vad_latency_s = max(0.0, time.monotonic() - self.last_speech_mono)
             res = Utterance(
                 pcm=pcm,
                 raw_text=raw_text,
@@ -697,6 +726,7 @@ class StreamingVAD:
                 trigger_kind=self.trigger_kind,
                 rms_avg=self.rms_sum / max(1, self.rms_count),
                 rms_peak=self.rms_peak,
+                vad_latency_s=vad_latency_s,
             )
             enough = self.speech_frames >= self.min_speech_frames
             self.reset_utterance()
@@ -782,44 +812,66 @@ class StreamingSpeaker:
     BOUNDARY_RE = re.compile(r"[。！？!?；;…\n]+")
     SOFT_RE = re.compile(r"[，,、：:]")
 
-    def __init__(self, assistant, max_chars=36):
+    def __init__(self, assistant, max_chars=36, first_chunk_chars=16):
         self.assistant = assistant
         self.max_chars = max(12, int(max_chars))
+        self.first_chunk_chars = max(6, min(self.max_chars, int(first_chunk_chars)))
         self.buf = ""
         self.chunks = []
         self.spoke_any = False
+        self.epoch = getattr(assistant, "playback_epoch", 0)
+
+    def cancelled(self):
+        fn = getattr(self.assistant, "is_playback_cancelled", None)
+        return bool(fn(self.epoch)) if fn else False
 
     def feed(self, text):
-        if not text:
+        if not text or self.cancelled():
             return
         self.buf += text
         while True:
+            if self.cancelled():
+                self.buf = ""
+                return
+            limit = self.first_chunk_chars if not self.chunks else self.max_chars
             cut = 0
             m = self.BOUNDARY_RE.search(self.buf)
             if m and self.buf[:m.end()].strip():
                 cut = m.end()
-            elif len(self.buf) >= self.max_chars:
-                m2 = self.SOFT_RE.search(self.buf[: self.max_chars + 12])
-                cut = m2.end() if m2 else self.max_chars
+            elif len(self.buf) >= limit:
+                m2 = self.SOFT_RE.search(self.buf[: limit + 12])
+                cut = m2.end() if m2 else limit
             if not cut:
                 break
             chunk = self.buf[:cut]
             self.buf = self.buf[cut:]
             self._emit(chunk)
+            if self.cancelled():
+                self.buf = ""
+                return
 
     def flush(self):
+        if self.cancelled():
+            self.buf = ""
+            return
         if self.buf.strip():
             chunk = self.buf
             self.buf = ""
             self._emit(chunk)
 
     def _emit(self, chunk):
+        if self.cancelled():
+            return
         text = clean_for_tts(chunk)
         if not text:
             return
         self.chunks.append(text)
-        self.spoke_any = True
-        self.assistant.speak_stream_chunk(text)
+        mark = getattr(self.assistant, "_trace_mark", None)
+        if mark:
+            mark("first_sentence_ready")
+        ok = self.assistant.speak_stream_chunk(text)
+        if ok is not False:
+            self.spoke_any = True
 
 
 # ---------------------------------------------------------------------------
@@ -1157,6 +1209,14 @@ class HybridAssistant:
         self.cloud_asr_idle_poll_s = float(cfg.get("cloud_asr_idle_poll_s", 3.0))
         self.cloud_asr_primary = bool(cfg.get("cloud_asr_primary", False))
         self.cloud_asr_primary_timeout_s = float(cfg.get("cloud_asr_primary_timeout_s", 6.0))
+        self.cloud_asr_muted = False
+        self.cloud_asr_muted_awaken = ""
+        self.cloud_asr_muted_at = 0.0
+        self.cloud_asr_mute_timeout_s = float(cfg.get("cloud_asr_mute_timeout_s", 8.0))
+        self.cloud_asr_resync_awaken = ""
+        self.volume_restore_pending = False
+        self.volume_retry_at = 0.0
+        self.last_local_fallback = ("", 0.0)
         self.pending_cloud_utterance = None
         self.last_cloud_asr_handled_ts = 0.0
         self.last_console_retry = 0.0
@@ -1188,6 +1248,25 @@ class HybridAssistant:
         self.pending_agent = None
         self.vad = None
         self.start_time = time.time()
+        # Latency tracing, barge-in and continuous-conversation state.
+        latency_cfg = cfg.get("latency") or {}
+        latency_file = (latency_cfg.get("file") or str(self.base_dir / "data" / "latency_metrics.json"))
+        if not os.path.isabs(latency_file):
+            latency_file = str(self.base_dir / latency_file)
+        self.latency = LatencyTracker(latency_cfg, logger=log, file_path=latency_file)
+        self.active_trace = None
+        self.current_request_id = ""
+        self.playback_epoch = 0
+        self.pending_barge_utterance = None
+        self.barge_in_poll = False
+        self.reply_cancelled = False
+        self.active_reply_awaken = ""
+        self.cloud_watch_started_mono = 0.0
+        self.conversation_until = 0.0
+        self.followup_window_s = float((cfg.get("llm") or {}).get("followup_window_s", 45.0))
+        self.llm_client = None
+        self.audio_stall_timeout_s = float(cfg.get("audio_stall_timeout_s", 15.0))
+        self._no_audio_warned = False
         self._load_state()
 
     # ---------- persistence ----------
@@ -1384,6 +1463,21 @@ class HybridAssistant:
             log(f"[volume] media volume -> {n}")
         return True
 
+    def set_volume_reliable(self, n):
+        """Set volume, reconnecting the telnet console once on failure."""
+        for attempt in range(2):
+            if self.set_volume(n, quiet=True):
+                return True
+            if attempt == 0:
+                try:
+                    self.reconnect_console()
+                except Exception as e:
+                    log(f"[volume] reconnect after set failure failed: {e}")
+                    self.console = None
+                    return False
+                time.sleep(0.1)
+        return False
+
     def suppress_cloud(self):
         if self.cloud_suppressed:
             return
@@ -1399,6 +1493,39 @@ class HybridAssistant:
             log(f"[interrupt] suppress warning: {e}")
         self.cloud_suppressed = True
         self.cloud_asr_resync = True
+        self.cloud_asr_resync_awaken = self.cloud_watch_awaken or ""
+
+    def mute_for_cloud_asr(self):
+        if not self.cloud_asr_primary or self.cloud_suppressed or self.cloud_asr_muted:
+            return
+        log("[cloud-asr] muting during cloud ASR wait")
+        try:
+            if self.set_volume(0, quiet=True):
+                self.cloud_asr_muted = True
+                self.cloud_asr_muted_at = time.time()
+            else:
+                log("[cloud-asr] mute failed; leaving volume unchanged")
+        except Exception as e:
+            log(f"[cloud-asr] mute warning: {e}")
+
+    def restore_asr_mute(self):
+        if not self.cloud_asr_muted and not self.volume_restore_pending:
+            return
+        if self.cloud_suppressed:
+            self.cloud_asr_muted = False
+            self.cloud_asr_muted_at = 0.0
+            return
+        ok = self.set_volume_reliable(self.target_volume)
+        if ok:
+            self.cloud_asr_muted = False
+            self.cloud_asr_muted_at = 0.0
+            self.volume_restore_pending = False
+            log(f"[cloud-asr] volume restored after ASR wait -> {self.target_volume}")
+        else:
+            self.cloud_asr_muted = True
+            self.volume_restore_pending = True
+            self.volume_retry_at = time.time() + 1.0
+            log("[cloud-asr] volume restore failed; will retry")
 
     def request_local_exit(self):
         """Fire `aivsproxy soundBoxCtl 24 &` on the primary console.
@@ -1471,16 +1598,29 @@ class HybridAssistant:
         wait_s = float(self.cfg.get("interrupt", {}).get("wait_after_exit_s", 0.05))
         if wait_s > 0:
             time.sleep(wait_s)
-        self.set_volume(self.target_volume, quiet=True)
+        if not self.set_volume_reliable(self.target_volume):
+            self.volume_restore_pending = True
+            self.volume_retry_at = time.time() + 1.0
+            log("[interrupt] volume restore failed; will retry")
+            return
         self.cloud_suppressed = False
+        self.cloud_asr_muted = False
+        self.cloud_asr_muted_at = 0.0
+        self.volume_restore_pending = False
         log(f"[interrupt] media volume restored -> {self.target_volume}")
 
     def force_volume_restore(self):
+        ok = False
         try:
-            self.set_volume(self.target_volume, quiet=True)
-            self.cloud_suppressed = False
+            ok = self.set_volume_reliable(self.target_volume)
         except Exception:
-            pass
+            ok = False
+        self.cloud_suppressed = False
+        self.cloud_asr_muted = False
+        self.cloud_asr_muted_at = 0.0
+        self.volume_restore_pending = not ok
+        if not ok:
+            self.volume_retry_at = time.time() + 1.0
 
     # ---------- cloud log polling ----------
     def _snapshot_aivs_logs(self):
@@ -1659,7 +1799,7 @@ class HybridAssistant:
             self.cloud_asr_poll_s, self.cloud_asr_idle_poll_s)
         if now - self.cloud_asr_last_poll < interval:
             return
-        if self.cloud_suppressed or now < self.suppress_until:
+        if self.cloud_suppressed or (now < self.suppress_until and not self.barge_in_poll):
             return
         self.cloud_asr_last_poll = now
         raw = self._snapshot_instruction_log()
@@ -1677,9 +1817,18 @@ class HybridAssistant:
                 f"text={latest_text!r} final={has_final} answer={has_answer} tail={tail!r}"
             )
         if awaken:
+            if (self.cloud_asr_primary and self.cloud_asr_baseline
+                    and not self.cloud_suppressed
+                    and awaken != self.cloud_asr_muted_awaken):
+                self.cloud_asr_muted_awaken = awaken
+                if self.cloud_asr_muted:
+                    self.cloud_asr_muted_at = now
+                else:
+                    self.mute_for_cloud_asr()
             if awaken != self.cloud_watch_awaken:
                 self.cloud_watch_awaken = awaken
                 self.cloud_watch_activity = now
+                self.cloud_watch_started_mono = time.monotonic()
                 self.cloud_watch_last_text = latest_text
                 self.cloud_watch_has_final = has_final
                 # has_final is not an answer: a stalled cloud reply after ASR
@@ -1698,20 +1847,32 @@ class HybridAssistant:
         elif self.cloud_watch_awaken:
             self.cloud_watch_awaken = ""
             self.cloud_watch_activity = 0.0
+            self.cloud_watch_started_mono = 0.0
             self.cloud_watch_last_text = ""
             self.cloud_watch_has_final = False
             self.cloud_watch_answered = False
+            self.restore_asr_mute()
         results = self._parse_instruction_asr(raw)
         finals = [r for r in results if r["final"]]
         if not self.cloud_asr_baseline or self.cloud_asr_resync:
-            for r in finals:
-                self.cloud_asr_seen.add((r["dialog_id"], r["text"]))
+            resync = self.cloud_asr_resync
+            same_dialog = (not self.cloud_asr_baseline
+                           or not awaken
+                           or awaken == self.cloud_asr_resync_awaken)
+            if same_dialog:
+                for r in finals:
+                    self.cloud_asr_seen.add((r["dialog_id"], r["text"]))
             self.cloud_asr_baseline = True
-            if self.cloud_asr_resync:
+            self.cloud_asr_muted_awaken = awaken or ""
+            if resync:
                 self.cloud_asr_resync = False
+                self.cloud_asr_resync_awaken = ""
                 self.cloud_watch_activity = now
                 self.cloud_watch_answered = True
-                log("[cloud-asr] resynced after local interrupt")
+                if same_dialog:
+                    self.restore_asr_mute()
+                log("[cloud-asr] resynced after local interrupt"
+                    + ("" if same_dialog else " (new dialog kept)"))
         if (self.cloud_listen_timeout_s > 0 and self.cloud_watch_awaken
                 and not self.cloud_watch_answered
                 and now - self.cloud_watch_activity >= self.cloud_listen_timeout_s):
@@ -1722,6 +1883,7 @@ class HybridAssistant:
             except Exception as e:
                 log(f"[cloud-watch] exit failed: {e}")
             self.cloud_watch_answered = True
+            self.restore_asr_mute()
         if not self.cloud_asr_baseline:
             return
         if self.cloud_asr_resync:
@@ -1740,19 +1902,52 @@ class HybridAssistant:
             text = r["text"].strip()
             norm = normalize_match(text)
             if not norm or norm == "退出小爱":
+                self.restore_asr_mute()
+                continue
+            fb_norm, fb_ts = self.last_local_fallback
+            if (fb_norm and time.time() - fb_ts < 8.0
+                    and (norm == fb_norm
+                         or difflib.SequenceMatcher(None, norm, fb_norm).ratio() >= 0.6)):
+                log(f"[cloud-asr] skip late cloud final after local fallback: {text!r}")
+                self.restore_asr_mute()
                 continue
             log(f"[cloud-asr] final={text!r} dialog={r['dialog_id']}")
             if self._is_recent_vosk_duplicate(norm):
                 log(f"[cloud-asr] skip duplicate of recent local trigger: {text!r}")
+                self.restore_asr_mute()
                 continue
             utt = Utterance(pcm=b"", raw_text=text, text=norm, duration=0.0,
-                            rms_avg=0.0, rms_peak=0.0, source="cloud_asr")
+                            rms_avg=0.0, rms_peak=0.0, source="cloud_asr",
+                            asr_latency_s=(max(0.0, time.monotonic() - self.cloud_watch_started_mono)
+                                           if self.cloud_watch_started_mono else 0.0))
+            if (self.barge_in_poll
+                    and (not self.active_reply_awaken
+                         or self.cloud_watch_awaken != self.active_reply_awaken)):
+                log(f"[barge-in] command during playback: {text!r} dialog={r['dialog_id']}")
+                self.pending_barge_utterance = utt
+                self.stop_current_playback("barge-in")
+                continue
             prev_followup = self.current_followup
             self.current_followup = True
             try:
                 self.handle_utterance(utt)
+            except Exception as e:
+                log(f"[cloud-asr] handle failed: {e}")
+                self.force_volume_restore()
             finally:
                 self.current_followup = prev_followup
+
+        # Safety net: a wake that muted the speaker must never stay muted if
+        # the cloud answered without a parseable final or the log rotated.
+        if self.cloud_asr_muted and not self.cloud_suppressed:
+            cur = time.time()
+            age = cur - self.cloud_asr_muted_at if self.cloud_asr_muted_at else 0.0
+            answered_idle = (self.cloud_watch_answered
+                             and cur - self.cloud_watch_activity >= 1.0)
+            if ((self.cloud_asr_mute_timeout_s > 0 and age >= self.cloud_asr_mute_timeout_s)
+                    or answered_idle):
+                log(f"[cloud-asr] unmute watchdog (age={age:.1f}s answered={self.cloud_watch_answered})")
+                self.restore_asr_mute()
 
     def _is_recent_vosk_duplicate(self, norm):
         now = time.time()
@@ -2118,10 +2313,132 @@ class HybridAssistant:
         for eid in resolved:
             attrs = (state_map.get(eid) or {}).get("attributes") or {}
             names.append(str(attrs.get("friendly_name") or eid))
+        checks = self._ha_verification_checks(domain, service, resolved, payload)
+        verified = None
+        if checks:
+            verified = self._ha_verify_action(checks, result, payload)
         log(f"[ha-tool] call {domain}.{service} entities={resolved} "
-            f"data_keys={sorted(k for k in payload if k != 'entity_id')} -> ok")
+            f"data_keys={sorted(k for k in payload if k != 'entity_id')} "
+            f"-> accepted verified={verified}")
         detail = ("；状态：" + ", ".join(changed[:8])) if changed else ""
+        if verified is False:
+            return (f"已提交 {domain}.{service}，目标：{', '.join(names)}，"
+                    f"但暂未确认设备状态变化（可能设备离线或响应较慢）{detail}")
         return f"已执行 {domain}.{service}，目标：{', '.join(names)}{detail}"
+
+    def _ha_verification_checks(self, domain, service, resolved, data):
+        """Build observable state predicates for common HA services."""
+        checks = []
+        if service in ("turn_on", "turn_off") and domain in (
+                "light", "switch", "fan", "climate", "input_boolean", "humidifier",
+                "media_player"):
+            want_on = service == "turn_on"
+            for eid in resolved:
+                def check(st, eid=eid, want_on=want_on):
+                    state = str((st or {}).get("state") or "").lower()
+                    if not state or state in ("unavailable", "unknown"):
+                        return False
+                    if domain == "climate" and want_on:
+                        return state != "off"
+                    return state != "off" if want_on else state == "off"
+                checks.append((eid, check))
+        elif service == "set_temperature" and "temperature" in data:
+            want = float(data["temperature"])
+            for eid in resolved:
+                def check(st, eid=eid, want=want):
+                    val = ((st or {}).get("attributes") or {}).get("temperature")
+                    try:
+                        return val is not None and abs(float(val) - want) <= 0.6
+                    except (TypeError, ValueError):
+                        return False
+                checks.append((eid, check))
+        elif service == "set_hvac_mode" and "hvac_mode" in data:
+            want = str(data["hvac_mode"]).lower()
+            for eid in resolved:
+                checks.append((eid, lambda st, want=want: str((st or {}).get("state") or "").lower() == want))
+        elif service == "set_fan_mode" and "fan_mode" in data:
+            want = str(data["fan_mode"]).lower()
+            for eid in resolved:
+                def check(st, want=want):
+                    val = ((st or {}).get("attributes") or {}).get("fan_mode")
+                    return val is not None and str(val).lower() == want
+                checks.append((eid, check))
+        elif service == "set_humidity" and "humidity" in data:
+            want = float(data["humidity"])
+            for eid in resolved:
+                def check(st, want=want):
+                    val = ((st or {}).get("attributes") or {}).get("target_humidity")
+                    try:
+                        return val is not None and abs(float(val) - want) <= 1.0
+                    except (TypeError, ValueError):
+                        return False
+                checks.append((eid, check))
+        elif domain == "media_player" and service == "volume_set" and "volume_level" in data:
+            want = float(data["volume_level"])
+            for eid in resolved:
+                def check(st, want=want):
+                    val = ((st or {}).get("attributes") or {}).get("volume_level")
+                    try:
+                        return val is not None and abs(float(val) - want) <= 0.02
+                    except (TypeError, ValueError):
+                        return False
+                checks.append((eid, check))
+        elif service == "set_percentage" and "percentage" in data:
+            want = float(data["percentage"])
+            for eid in resolved:
+                def check(st, want=want):
+                    val = ((st or {}).get("attributes") or {}).get("percentage")
+                    try:
+                        return val is not None and abs(float(val) - want) <= 1.0
+                    except (TypeError, ValueError):
+                        return False
+                checks.append((eid, check))
+        elif service == "volume_mute" and "is_volume_muted" in data:
+            want = bool(data["is_volume_muted"])
+            for eid in resolved:
+                def check(st, want=want):
+                    val = ((st or {}).get("attributes") or {}).get("is_volume_muted")
+                    return val is not None and bool(val) == want
+                checks.append((eid, check))
+        return checks
+
+    def _ha_verify_action(self, checks, result, payload):
+        """Verify observed device state; returns True/False (None = not verifiable)."""
+        if not checks:
+            return None
+        cfg = self.ha_control_cfg or {}
+        try:
+            timeout = max(0.0, float(cfg.get("verify_timeout_s", 1.2)))
+        except (TypeError, ValueError):
+            timeout = 1.2
+
+        def satisfied(states):
+            smap = {str(st.get("entity_id") or "").lower(): st
+                    for st in (states or []) if isinstance(st, dict)}
+            for eid, pred in checks:
+                st = smap.get(eid.lower())
+                if st is None:
+                    return False
+                try:
+                    if not pred(st):
+                        return False
+                except Exception:
+                    return False
+            return True
+
+        if isinstance(result, list) and result and satisfied(result):
+            return True
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                states = self._ha_states(force=True)
+                if satisfied(states):
+                    return True
+            except Exception as e:
+                log(f"[ha-tool] verify state fetch warning: {e}")
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(min(0.25, max(0.05, timeout / 8.0 or 0.1)))
 
     # ---------- local fast path for simple AC commands ----------
     @staticmethod
@@ -2280,6 +2597,55 @@ class HybridAssistant:
             log(f"[ha-tts] request failed: {e}")
             return False
 
+    def _trace_mark(self, stage):
+        trace = getattr(self, "active_trace", None)
+        if trace is None:
+            return
+        try:
+            if stage == "playback_finished" or stage not in trace.stages:
+                trace.mark(stage)
+        except Exception:
+            pass
+
+    def is_playback_cancelled(self, epoch=None):
+        if epoch is None:
+            epoch = getattr(self, "playback_epoch", 0)
+        return epoch != getattr(self, "playback_epoch", 0) or bool(
+            getattr(self, "stop_event", None) and self.stop_event.is_set())
+
+    def cancel_playback(self, reason="cancel"):
+        self.playback_epoch = getattr(self, "playback_epoch", 0) + 1
+        self.suppress_until = 0.0
+        self.reply_cancelled = True
+        self._trace_mark("playback_finished")
+        log(f"[barge-in] cancel current playback ({reason}) epoch={self.playback_epoch}")
+
+    def stop_current_playback(self, reason="barge-in"):
+        """Stop our TTS/stream and exit the current speaker dialog now."""
+        self.cancel_playback(reason)
+        if not self.cloud_suppressed:
+            self.suppress_cloud()
+        else:
+            self.cloud_asr_resync = True
+            self.cloud_asr_resync_awaken = self.cloud_watch_awaken or ""
+
+    def process_pending_barge(self):
+        utt = getattr(self, "pending_barge_utterance", None)
+        if utt is None:
+            return False
+        self.pending_barge_utterance = None
+        log(f"[barge-in] processing interrupted command: {utt.text!r}")
+        prev_followup = self.current_followup
+        self.current_followup = True
+        try:
+            self.handle_utterance(utt)
+        except Exception as e:
+            log(f"[barge-in] handle failed: {e}")
+            self.force_volume_restore()
+        finally:
+            self.current_followup = prev_followup
+        return True
+
     def drain_audio(self):
         while True:
             try:
@@ -2293,55 +2659,106 @@ class HybridAssistant:
             self.drain_audio()
             time.sleep(0.05)
 
+    def wait_playback(self, seconds, epoch=None):
+        """Wait for estimated playback duration while polling for barge-in."""
+        if epoch is None:
+            epoch = getattr(self, "playback_epoch", 0)
+        end = time.time() + max(0.0, seconds)
+        prev_barge = getattr(self, "barge_in_poll", False)
+        self.barge_in_poll = True
+        try:
+            while time.time() < end and not self.is_playback_cancelled(epoch):
+                self.drain_audio()
+                try:
+                    self.poll_cloud_asr()
+                except Exception as e:
+                    log(f"[barge-in] poll warning: {e}")
+                time.sleep(0.05)
+        finally:
+            self.barge_in_poll = prev_barge
+        return not self.is_playback_cancelled(epoch)
+
     def speak_reply(self, text, wait=True):
         text = clean_for_tts(text)
         if not text:
-            return
+            return False
+        epoch = getattr(self, "playback_epoch", 0)
+        self.reply_cancelled = False
+        self._trace_mark("tts_started")
         if self.args.no_speak:
             if self.cloud_suppressed:
                 self.restore_volume_after_interrupt()
             log(f"[tts] --no-speak: {text}")
-            return
+            self._trace_mark("first_audio_ready")
+            self._trace_mark("playback_started")
+            self._trace_mark("playback_finished")
+            return True
         if self.cloud_suppressed:
             self.restore_volume_after_interrupt()
+        elif self.cloud_asr_muted:
+            self.restore_asr_mute()
+        self.active_reply_awaken = self.cloud_watch_awaken or ""
         ok = self.ha_tts(text)
         if not ok:
-            return
+            if self.cloud_suppressed:
+                self.restore_volume_after_interrupt()
+            return False
+        self._trace_mark("first_audio_ready")
+        self._trace_mark("playback_started")
         dur = self.estimate_tts_seconds(text)
         if wait:
             self.suppress_until = time.time() + dur
             self.drain_audio()
             if self.vad:
                 self.vad.reset()
-            self.sleep_draining(dur + 0.15)
+            self.wait_playback(dur + 0.15, epoch)
+            self.suppress_until = 0.0
             self.drain_audio()
             if self.vad:
                 self.vad.reset()
+        self._trace_mark("playback_finished")
+        return not self.is_playback_cancelled(epoch)
 
     def speak_stream_chunk(self, text):
         """Speak one streamed sentence/piece; next call replaces the previous TTS."""
         text = clean_for_tts(text)
         if not text:
             return False
+        epoch = getattr(self, "playback_epoch", 0)
+        if self.is_playback_cancelled(epoch):
+            return False
+        self._trace_mark("tts_started")
         if self.args.no_speak:
             if self.cloud_suppressed:
                 self.restore_volume_after_interrupt()
             log(f"[tts:stream] --no-speak: {text}")
+            self._trace_mark("first_audio_ready")
+            self._trace_mark("playback_started")
+            self._trace_mark("playback_finished")
             return True
         if self.cloud_suppressed:
             self.restore_volume_after_interrupt()
+        elif self.cloud_asr_muted:
+            self.restore_asr_mute()
+        self.active_reply_awaken = self.cloud_watch_awaken or ""
         ok = self.ha_tts(text)
         if not ok:
+            if self.cloud_suppressed:
+                self.restore_volume_after_interrupt()
             return False
+        self._trace_mark("first_audio_ready")
+        self._trace_mark("playback_started")
         dur = self.estimate_tts_seconds(text)
         self.suppress_until = time.time() + dur
         if self.vad:
             self.vad.reset()
-        self.sleep_draining(dur + 0.1)
+        completed = self.wait_playback(dur + 0.1, epoch)
+        self.suppress_until = 0.0
         self.drain_audio()
         if self.vad:
             self.vad.reset()
-        return True
+        self._trace_mark("playback_finished")
+        return completed
 
     def speak_text_chunked(self, text, max_chars=36):
         spp = StreamingSpeaker(self, max_chars=max_chars)
@@ -2395,37 +2812,52 @@ class HybridAssistant:
             )
         return out
 
-    def llm_tool_specs(self):
+    def llm_tool_specs(self, include_web=True):
         specs = []
-        if (self.cfg.get("web") or {}).get("enabled", True):
+        if include_web and (self.cfg.get("web") or {}).get("enabled", True):
             specs.extend(LLM_TOOL_SPECS)
         if self.ha_control_enabled:
             specs.extend(HA_TOOL_SPECS)
         return specs
 
+    def needs_web_tools(self, user_text):
+        web = self.cfg.get("web") or {}
+        if not web.get("enabled", True):
+            return False
+        if not web.get("auto_route", True):
+            return True
+        q = (user_text or "")
+        if URL_RE.search(q):
+            return True
+        return bool(STRONG_WEB_NEED_RE.search(q))
+
+    def _get_llm_client(self):
+        client = getattr(self, "llm_client", None)
+        if client is None:
+            client = LLMClient(self.cfg)
+            self.llm_client = client
+        return client
+
     def query_llm(self, user_text):
         llm = self.cfg.get("llm") or {}
-        url, headers = self._llm_url_headers()
-        headers = dict(headers)
-        headers["Accept"] = "application/json"
+        client = self._get_llm_client()
         max_turns = int(llm.get("max_history_turns", 12))
         messages = self._llm_messages_for(user_text)
-        tools = self.llm_tool_specs()
+        include_web = self.needs_web_tools(user_text)
+        tools = self.llm_tool_specs(include_web=include_web)
         max_rounds = max(
-            int((self.cfg.get("web") or {}).get("max_tool_rounds", 3)),
-            int((self.ha_control_cfg or {}).get("max_tool_rounds", 4)),
+            int((self.cfg.get("web") or {}).get("max_tool_rounds", 3)) if include_web else 0,
+            int((self.ha_control_cfg or {}).get("max_tool_rounds", 4)) if self.ha_control_enabled else 0,
         ) if tools else 0
-        t0 = time.time()
+        t0 = time.monotonic()
+        self._trace_mark("llm_started")
         try:
             for rnd in range(max_rounds + 1):
                 payload = self._llm_payload(
                     messages, stream=False,
                     tools=tools if (tools and rnd < max_rounds) else None)
-                req = urllib.request.Request(
-                    url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=float(llm.get("timeout", 30))) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                data = client.post_json(payload, timeout=float(llm.get("timeout", 30)))
+                self._trace_mark("first_token_received")
                 message = data["choices"][0]["message"]
                 content = message.get("content") or ""
                 tool_calls = message.get("tool_calls") or []
@@ -2447,18 +2879,24 @@ class HybridAssistant:
                         })
                     continue
                 msg = clean_for_tts(content)
-                log(f"[llm] {time.time()-t0:.2f}s reply={msg!r}")
+                log(f"[llm] {time.monotonic()-t0:.2f}s reply={msg!r}")
                 if not msg:
                     return None
-                self.history.append({"role": "user", "content": user_text})
-                self.history.append({"role": "assistant", "content": msg})
-                self.history = self.history[-max_turns * 2:]
-                self._save_state()
+                self._remember_turn(user_text, msg, max_turns)
+                self.conversation_until = time.time() + self.followup_window_s
                 return msg
             return None
         except Exception as e:
-            log(f"[llm] request failed after {time.time()-t0:.2f}s: {e}")
+            log(f"[llm] request failed after {time.monotonic()-t0:.2f}s: {e}")
             return None
+
+    def _remember_turn(self, user_text, reply, max_turns=None):
+        if max_turns is None:
+            max_turns = int((self.cfg.get("llm") or {}).get("max_history_turns", 12))
+        self.history.append({"role": "user", "content": user_text})
+        self.history.append({"role": "assistant", "content": reply})
+        self.history = self.history[-max_turns * 2:]
+        self._save_state()
 
     def _llm_url_headers(self):
         llm = self.cfg.get("llm") or {}
@@ -2500,62 +2938,81 @@ class HybridAssistant:
         """Stream a DeepSeek answer to speaker TTS, optionally using web tools."""
         llm = self.cfg.get("llm") or {}
         web_cfg = self.cfg.get("web") or {}
-        tools = self.llm_tool_specs()
+        include_web = self.needs_web_tools(user_text)
+        tools = self.llm_tool_specs(include_web=include_web)
         use_tools = bool(tools)
         max_rounds = max(
-            int(web_cfg.get("max_tool_rounds", 3)),
-            int((self.ha_control_cfg or {}).get("max_tool_rounds", 4)),
+            int(web_cfg.get("max_tool_rounds", 3)) if include_web else 0,
+            int((self.ha_control_cfg or {}).get("max_tool_rounds", 4)) if self.ha_control_enabled else 0,
         ) if use_tools else 0
         max_rounds = max(0, max_rounds)
-        url, headers = self._llm_url_headers()
+        client = self._get_llm_client()
         messages = self._llm_messages_for(user_text)
-        speaker = StreamingSpeaker(self, max_chars=int(llm.get("stream_chunk_chars", 36)))
-        t0 = time.time()
+        speaker = StreamingSpeaker(
+            self,
+            max_chars=int(llm.get("stream_chunk_chars", 36)),
+            first_chunk_chars=int(llm.get("stream_first_chunk_chars", 16)),
+        )
+        epoch = getattr(self, "playback_epoch", 0)
+        t0 = time.monotonic()
         final_raw = ""
         last_content = ""
         failed = False
+        cancelled = False
+        first_token_marked = False
+        self._trace_mark("llm_started")
         for rnd in range(max_rounds + 1):
             include_tools = use_tools and rnd < max_rounds
             payload = self._llm_payload(messages, stream=True, tools=tools if include_tools else None)
-            req = urllib.request.Request(
-                url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers=headers, method="POST")
             content_parts = []
             tool_calls = {}
+            resp = None
+            stream_complete = False
             try:
-                with urllib.request.urlopen(req, timeout=float(llm.get("timeout", 30))) as resp:
-                    for raw_line in resp:
-                        line = raw_line.decode("utf-8", "replace").strip()
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
+                resp = client.post_stream(payload, timeout=float(llm.get("timeout", 30)))
+                for obj in iter_sse_json(resp):
+                    if self.is_playback_cancelled(epoch):
+                        cancelled = True
+                        self.reply_cancelled = True
+                        break
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if isinstance(piece, str) and piece:
+                        if not first_token_marked:
+                            first_token_marked = True
+                            self._trace_mark("first_token_received")
+                        content_parts.append(piece)
+                        speaker.feed(piece)
+                        if self.is_playback_cancelled(epoch):
+                            cancelled = True
+                            self.reply_cancelled = True
                             break
-                        try:
-                            obj = json.loads(data)
-                        except ValueError:
-                            continue
-                        choices = obj.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        piece = delta.get("content")
-                        if isinstance(piece, str) and piece:
-                            content_parts.append(piece)
-                            speaker.feed(piece)
-                        for tc in delta.get("tool_calls") or []:
-                            idx = tc.get("index", 0)
-                            acc = tool_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                            if tc.get("id") and not acc["id"]:
-                                acc["id"] = tc["id"]
-                            fn = tc.get("function") or {}
-                            if fn.get("name") and not acc["name"]:
-                                acc["name"] = fn["name"]
-                            if fn.get("arguments"):
-                                acc["arguments"] += fn["arguments"]
+                    for tc in delta.get("tool_calls") or []:
+                        idx = tc.get("index", 0)
+                        acc = tool_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                        if tc.get("id") and not acc["id"]:
+                            acc["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name") and not acc["name"]:
+                            acc["name"] = fn["name"]
+                        if fn.get("arguments"):
+                            acc["arguments"] += fn["arguments"]
+                if not cancelled:
+                    stream_complete = True
             except Exception as e:
-                log(f"[llm] stream failed at round {rnd} after {time.time()-t0:.2f}s: {e}")
+                log(f"[llm] stream failed at round {rnd} after {time.monotonic()-t0:.2f}s: {e}")
                 failed = True
+                last_content = "".join(content_parts).strip()
+            finally:
+                if resp is not None:
+                    client.release_stream(resp, reusable=bool(stream_complete and not cancelled))
+            if cancelled:
+                log("[barge-in] LLM stream cancelled")
+                return ""
+            if failed:
                 break
             content = "".join(content_parts).strip()
             last_content = content
@@ -2581,6 +3038,9 @@ class HybridAssistant:
                         } for c in calls],
                     })
                     for c in calls:
+                        if self.is_playback_cancelled(epoch):
+                            self.reply_cancelled = True
+                            return ""
                         result = self.execute_llm_tool(c["name"], c["arguments"])
                         messages.append({"role": "tool", "tool_call_id": c["id"], "content": result})
                     continue
@@ -2588,18 +3048,21 @@ class HybridAssistant:
             break
         else:
             final_raw = last_content
-        llm_elapsed = time.time() - t0
+        if self.is_playback_cancelled(epoch):
+            self.reply_cancelled = True
+            return ""
+        llm_elapsed = time.monotonic() - t0
         speaker.flush()
+        if self.is_playback_cancelled(epoch):
+            self.reply_cancelled = True
+            return ""
         if failed and not final_raw:
             final_raw = last_content
         msg = clean_for_tts(final_raw)
         if msg:
             log(f"[llm] {llm_elapsed:.2f}s reply={msg!r}")
-            max_turns = int(llm.get("max_history_turns", 12))
-            self.history.append({"role": "user", "content": user_text})
-            self.history.append({"role": "assistant", "content": msg})
-            self.history = self.history[-max_turns * 2:]
-            self._save_state()
+            self._remember_turn(user_text, msg)
+            self.conversation_until = time.time() + self.followup_window_s
             return msg
         if speaker.spoke_any:
             return ""
@@ -2735,13 +3198,15 @@ class HybridAssistant:
             return None
         wake = None
         rem = norm
-        if not followup:
-            idx, wake = self.find_wake(norm)
-            if wake is None:
-                return None
+        idx, wake = self.find_wake(norm)
+        if wake is not None:
             rem = norm[idx + len(wake):]
+        elif not followup:
+            return None
         if not rem:
             return ("wake_only", "")
+        if STOP_PLAYBACK_RE.match(rem):
+            return ("stop_playback", rem)
         if MODE_ENTER_RE.match(rem):
             return ("enter_ai", rem)
         if MODE_EXIT_RE.match(rem):
@@ -2756,12 +3221,27 @@ class HybridAssistant:
             return ("please", rem)
         if self._is_ha_trigger(rem):
             return ("please", rem)
+        if self._should_llm_followup(rem):
+            return ("please", rem)
         return ("cloud_query", rem)
+
+    def _should_llm_followup(self, rem):
+        if not rem or not getattr(self, "history", None):
+            return False
+        until = float(getattr(self, "conversation_until", 0.0) or 0.0)
+        if time.time() >= until:
+            return False
+        return bool(FOLLOWUP_CUE_RE.search(rem))
 
     def _is_ha_trigger(self, rem):
         if not getattr(self, "ha_control_enabled", False):
             return False
-        return bool(getattr(self, "ha_trigger_re", None) and self.ha_trigger_re.search(rem or ""))
+        if getattr(self, "ha_trigger_re", None) and self.ha_trigger_re.search(rem or ""):
+            return True
+        try:
+            return self._ha_direct_ac_action(rem) is not None
+        except Exception:
+            return False
 
     def on_partial(self, partial_norm):
         """Called from StreamingVAD while the user is still speaking."""
@@ -2787,6 +3267,7 @@ class HybridAssistant:
         if trigger == "ai_wake_only" or trigger in ("please", "enter_ai", "exit_ai", "ai_query", "agent_task"):
             if self.cloud_asr_primary:
                 log(f"[cloud-asr] deferred cloud interrupt for {trigger}; waiting for cloud ASR")
+                self.mute_for_cloud_asr()
             else:
                 self.suppress_cloud()
 
@@ -2842,15 +3323,28 @@ class HybridAssistant:
         log(f"[llm-route] query={query!r} ai_mode={self.ai_mode}")
         self.followup_until = 0.0
         self.awaiting_cloud_until = 0.0
+        self.reply_cancelled = False
         llm = self.cfg.get("llm") or {}
         if llm.get("stream", True):
             reply = self.answer_llm_stream(query)
             if reply is None:
+                if self.reply_cancelled:
+                    return ""
                 self.speak_reply("我这会儿没连上脑子，等会再问我一次吧。")
+            elif reply:
+                self.conversation_until = time.time() + self.followup_window_s
             return reply
-        reply = self.query_llm(query) or "我这会儿没连上脑子，等会再问我一次吧。"
-        self.speak_reply(reply)
-        return reply
+        self._trace_mark("llm_started")
+        reply = self.query_llm(query)
+        if reply:
+            self._trace_mark("first_token_received")
+            self.speak_reply(reply)
+            self.conversation_until = time.time() + self.followup_window_s
+            return reply
+        if self.reply_cancelled:
+            return ""
+        self.speak_reply("我这会儿没连上脑子，等会再问我一次吧。")
+        return None
 
     def handle_agent_dispatch(self, rem):
         if not self.cloud_suppressed:
@@ -2860,6 +3354,10 @@ class HybridAssistant:
         self.awaiting_cloud_until = 0.0
         if not task:
             self.speak_reply("要派发给 Claude 什么任务？")
+            return
+        if getattr(self, "pending_agent", None):
+            log("[agent] dispatch rejected: another Claude task is still pending")
+            self.speak_reply("上一个 Claude 任务还在处理，等它完成后再派发新的。")
             return
         log(f"[agent-route] task={task!r}")
         try:
@@ -2900,22 +3398,67 @@ class HybridAssistant:
         if self.cloud_suppressed:
             return
         self.pending_cloud_utterance = None
+        self.last_local_fallback = (normalize_match(p["text"]), time.time())
         log(f"[cloud-asr] timeout waiting for cloud final; local fallback: {p['text']!r} ({p['kind']})")
         utt = Utterance(pcm=b"", raw_text=p["text"], text=p["text"], duration=0.0,
                         rms_avg=0.0, rms_peak=0.0, trigger_kind=p.get("trigger_kind"),
                         source="vosk")
+        prev_followup = self.current_followup
+        self.current_followup = True
         try:
             self.handle_utterance(utt, allow_defer=False)
         except Exception as e:
             log(f"[cloud-asr] local fallback failed: {e}")
             self.force_volume_restore()
+        finally:
+            self.current_followup = prev_followup
 
     # ---------- utterance handling ----------
     def handle_utterance(self, utt, allow_defer=True):
+        source = getattr(utt, "source", "vosk")
+        tracker = getattr(self, "latency", None)
+        trace = tracker.start(source=source, text=utt.text) if tracker is not None else None
+        if trace is not None:
+            trace.mark("audio_received")
+            trace.mark("vad_started")
+            trace.mark("vad_finished")
+            trace.mark("asr_started")
+            trace.mark("asr_finished")
+            vad_lat = float(getattr(utt, "vad_latency_s", 0.0) or 0.0)
+            asr_lat = float(getattr(utt, "asr_latency_s", 0.0) or 0.0)
+            if vad_lat > 0:
+                trace.record_metric("vad_latency_ms", vad_lat * 1000.0)
+            if asr_lat > 0:
+                trace.record_metric("asr_latency_ms", asr_lat * 1000.0)
+        prev_trace = getattr(self, "active_trace", None)
+        prev_rid = getattr(self, "current_request_id", "")
+        self.active_trace = trace
+        self.current_request_id = trace.request_id if trace is not None else ""
+        self.reply_cancelled = False
+        status = "ok"
+        try:
+            result = self._handle_utterance_impl(utt, allow_defer=allow_defer)
+            if getattr(self, "reply_cancelled", False):
+                status = "cancelled"
+            return result
+        except Exception:
+            status = "error"
+            raise
+        finally:
+            if trace is not None:
+                try:
+                    trace.finish(status=status)
+                except Exception as e:
+                    log(f"[latency] finish failed: {e}")
+            self.active_trace = prev_trace
+            self.current_request_id = prev_rid if prev_rid else ""
+
+    def _handle_utterance_impl(self, utt, allow_defer=True):
         text = utt.text
         trigger_kind = utt.trigger_kind
         source = getattr(utt, "source", "vosk")
-        log(f"[asr] ({utt.duration:.2f}s rms={utt.rms_avg:.0f}/{utt.rms_peak:.0f}) "
+        rid = getattr(self, "current_request_id", "")
+        log(f"[asr] rid={rid} ({utt.duration:.2f}s rms={utt.rms_avg:.0f}/{utt.rms_peak:.0f}) "
             f"raw={utt.raw_text!r} norm={text!r} partial_trigger={trigger_kind} source={source}")
         if not text:
             if trigger_kind:
@@ -2936,6 +3479,7 @@ class HybridAssistant:
             self.last_cloud_asr_handled_ts = time.time()
         followup = self.current_followup
         info = self.analyze_command(text, self.ai_mode, followup)
+        self._trace_mark("intent_finished")
         final_kind, rem = info if info else (None, text)
         if pending_kind and final_kind == "cloud_query":
             log(f"[cloud-asr] keeping pending intent {pending_kind} for {text!r}")
@@ -2945,6 +3489,15 @@ class HybridAssistant:
             if self._defer_local_utterance(text, final_kind, rem, trigger_kind, allow_defer, source):
                 return
             self.recent_vosk_triggers.append((text, time.time()))
+
+        if final_kind == "stop_playback":
+            log(f"[stop] user stopped playback/request: {text!r}")
+            self.stop_current_playback("user-stop")
+            self.force_volume_restore()
+            self.awaiting_cloud_until = 0.0
+            self.followup_until = 0.0
+            self.conversation_until = 0.0
+            return
 
         # Mode switches
         if final_kind in ("enter_ai", "exit_ai"):
@@ -2960,10 +3513,11 @@ class HybridAssistant:
                 self._save_state()
                 reply = self.cfg.get("exit_ai_reply", "好，已退出 AI 模式。")
                 log("[mode] exited AI mode")
-            self.followup_until = 0.0
-            self.awaiting_cloud_until = 0.0
-            self.speak_reply(reply)
-            return
+                self.followup_until = 0.0
+                self.awaiting_cloud_until = 0.0
+                self.conversation_until = 0.0
+                self.speak_reply(reply)
+                return
 
         if final_kind == "wake_only":
             self.followup_until = time.time() + (6.0 if self.ai_mode else 5.0)
@@ -2973,6 +3527,7 @@ class HybridAssistant:
                 log("[trigger] AI mode wake; listening for follow-up")
             else:
                 log("[wake] detected; listening for follow-up")
+            self.restore_asr_mute()
             return
 
         if final_kind == "agent_task":
@@ -3001,8 +3556,10 @@ class HybridAssistant:
                 self.force_volume_restore()
                 self.followup_until = 0.0
                 return
+            self.restore_asr_mute()
             query = rem.strip()
             self.followup_until = 0.0
+            self.conversation_until = 0.0
             self.last_user_query = query
             self.awaiting_cloud_until = time.time() + float(self.cfg.get("cloud_reply_timeout_s", 15.0))
             self.cloud_failure_handled = False
@@ -3039,6 +3596,10 @@ class HybridAssistant:
                     log(f"[llm-route] recovered from partial trigger: {query!r}")
                     if not self.cloud_suppressed:
                         self.suppress_cloud()
+                    direct_reply = self.handle_ha_direct_query(query)
+                    if direct_reply is not None:
+                        self.speak_reply(direct_reply)
+                        return
                     self.answer_query(query)
                     return
             log(f"[trigger] partial trigger lost in final ({trigger_kind} -> {text!r}); restoring volume")
@@ -3053,6 +3614,29 @@ class HybridAssistant:
             log(f"[asr:echo] {text}")
 
     def trigger_cloud_fallback(self, reason, tts_text=None, tts_start=None):
+        tracker = getattr(self, "latency", None)
+        trace = tracker.start("cloud_fallback", getattr(self, "last_user_query", "")) if tracker else None
+        if trace is not None:
+            for stage in ("audio_received", "vad_started", "vad_finished", "asr_started",
+                          "asr_finished", "intent_finished"):
+                trace.mark(stage)
+        prev_trace = getattr(self, "active_trace", None)
+        self.active_trace = trace
+        status = "ok"
+        try:
+            result = self._trigger_cloud_fallback_impl(reason, tts_text, tts_start)
+            if getattr(self, "reply_cancelled", False):
+                status = "cancelled"
+            return result
+        except Exception:
+            status = "error"
+            raise
+        finally:
+            if trace is not None:
+                trace.finish(status=status)
+            self.active_trace = prev_trace
+
+    def _trigger_cloud_fallback_impl(self, reason, tts_text=None, tts_start=None):
         if self.cloud_failure_handled:
             return
         self.cloud_failure_handled = True
@@ -3088,14 +3672,17 @@ class HybridAssistant:
             raise RuntimeError("no active claude-desktop session with messaging pipe")
         transcript = Path(target["transcript"])
         offset = transcript.stat().st_size if transcript.is_file() else 0
+        task_id = uuid.uuid4().hex[:8]
+        marker = f"{AGENT_MARKER}[任务 {task_id}]"
         wrapped = (
-            f"{AGENT_MARKER}Shiroko 通过客厅小爱音箱派发任务：{task}\n"
+            f"{marker}Shiroko 通过客厅小爱音箱派发任务：{task}\n"
             "请直接处理。完成后请用不超过 150 字、适合直接朗读的简洁中文总结结果"
             "（不要 Markdown、不要 emoji）；如需确认或信息不足也请直接说明。"
         )
         send_to_claude_session(self.cfg, target, wrapped)
         self.pending_agent = {
             "task": task,
+            "task_id": task_id,
             "session_id": target["session_id"],
             "transcript": str(transcript),
             "offset": offset,
@@ -3106,9 +3693,11 @@ class HybridAssistant:
             "all_texts": [],
             "reply": "",
             "done": False,
-            "marker": AGENT_MARKER,
+            "marker": marker,
+            "marker_seen_count": 0,
         }
-        log(f"[agent] dispatched session={target['session_id']} pid={target['pid']} task={task!r}")
+        log(f"[agent] dispatched task_id={task_id} session={target['session_id']} "
+            f"pid={target['pid']} task={task!r}")
         return True
 
     def _process_agent_record(self, p, rec):
@@ -3119,7 +3708,9 @@ class HybridAssistant:
             if isinstance(content, str) and p["marker"] in content:
                 p["seen_user"] = True
                 p["seen_at"] = time.time()
-                log("[agent] task message appeared in session transcript; waiting for reply")
+                p["marker_seen_count"] = int(p.get("marker_seen_count", 0)) + 1
+                p["all_texts"] = []
+                log(f"[agent] task marker appeared in session transcript task_id={p.get('task_id')}")
             return
         if not p.get("seen_user") or typ != "assistant":
             return
@@ -3172,23 +3763,53 @@ class HybridAssistant:
             reply = clean_for_tts(p.get("reply", ""))
             task = p["task"]
             if reply:
-                log(f"[agent] reply received ({len(reply)} chars): {reply[:200]!r}")
-                self.history.append({"role": "user", "content": task})
-                self.history.append({"role": "assistant", "content": reply})
-                max_msgs = int((self.cfg.get("llm") or {}).get("max_history_turns", 12)) * 2
-                self.history = self.history[-max_msgs:]
-                self._save_state()
-                self.speak_text_chunked(reply)
+                log(f"[agent] reply received task_id={p.get('task_id')} "
+                    f"({len(reply)} chars): {reply[:200]!r}")
+                self._remember_turn(task, reply)
+                self.conversation_until = time.time() + self.followup_window_s
+                tracker = getattr(self, "latency", None)
+                trace = tracker.start("agent_reply", reply) if tracker else None
+                if trace is not None:
+                    trace.mark("audio_received")
+                    trace.mark("asr_finished")
+                    trace.mark("intent_finished")
+                prev_trace = getattr(self, "active_trace", None)
+                self.active_trace = trace
+                try:
+                    self.speak_text_chunked(reply)
+                finally:
+                    if trace is not None:
+                        trace.finish("ok")
+                    self.active_trace = prev_trace
             else:
-                log("[agent] finished without text reply")
+                log(f"[agent] finished without text reply task_id={p.get('task_id')}")
                 self.speak_reply("Claude 处理完了，但没有返回文字结果，可以到会话里看一下。")
             return
         timeout = float((self.cfg.get("agent") or {}).get("timeout_s", 300))
         if now - float(p["sent_at"]) > timeout:
-            log(f"[agent] timeout after {timeout:.0f}s waiting for session reply")
+            log(f"[agent] timeout after {timeout:.0f}s waiting for task_id={p.get('task_id')}")
             self.pending_agent = None
             self.speak_reply((self.cfg.get("agent") or {}).get(
                 "timeout_reply", "任务已经发给 Claude 了，还在处理，稍后可以到会话里看结果。"))
+
+    def poll_background(self):
+        """Poll cloud/agent state without letting one error kill the daemon."""
+        steps = (
+            ("cloud-log", self.poll_cloud_logs, False),
+            ("cloud-asr", self.poll_cloud_asr, True),
+            ("pending-cloud", self.check_pending_cloud_utterance, True),
+            ("agent", self.poll_agent_task, False),
+        )
+        for name, fn, recover_volume in steps:
+            try:
+                fn()
+            except Exception as e:
+                log(f"[poll] {name} error: {e}")
+                if recover_volume:
+                    try:
+                        self.force_volume_restore()
+                    except Exception as e2:
+                        log(f"[poll] volume recover failed: {e2}")
 
     # ---------- lifecycle ----------
     def setup(self):
@@ -3202,10 +3823,14 @@ class HybridAssistant:
         self.model = vosk.Model(model_path)
         vad_threshold = float(self.cfg.get("vad_threshold", 60.0))
         vad_noise_margin = float(self.cfg.get("vad_noise_margin", 18.0))
+        vad_silence_ms = int(self.cfg.get("vad_silence_ms", 480))
+        vad_min_speech_ms = int(self.cfg.get("vad_min_speech_ms", 240))
         self.vad = StreamingVAD(
             self.model,
             on_partial=self.on_partial,
             threshold=vad_threshold,
+            silence_ms=vad_silence_ms,
+            min_speech_ms=vad_min_speech_ms,
             vosk_gain=self.preprocessor.vosk_gain,
             noise_margin=vad_noise_margin,
         )
@@ -3215,15 +3840,27 @@ class HybridAssistant:
                 f"[audio-prep] highpass={pre.get('highpass_hz', 80.0)}Hz "
                 f"notch={pre.get('notch_hz', 3430.0)}Hz Q={pre.get('notch_q', 10.0)} "
                 f"vosk_gain={self.preprocessor.vosk_gain:.1f} "
-                f"vad_threshold={vad_threshold:.1f} noise_margin={vad_noise_margin:.1f}"
+                f"vad_threshold={vad_threshold:.1f} noise_margin={vad_noise_margin:.1f} "
+                f"silence_ms={vad_silence_ms} min_speech_ms={vad_min_speech_ms}"
             )
         else:
             log("[audio-prep] disabled")
-            log(f"[vad] threshold={vad_threshold:.1f} noise_margin={vad_noise_margin:.1f}")
+            log(f"[vad] threshold={vad_threshold:.1f} noise_margin={vad_noise_margin:.1f} "
+                f"silence_ms={vad_silence_ms} min_speech_ms={vad_min_speech_ms}")
         self.start_capture()
         self.set_volume(self.volume_current)
         log("[assistant] hybrid listener ready")
         log(f"[assistant] ai_mode={self.ai_mode} volume={self.volume_current}")
+
+    def audio_stall_status(self, now=None):
+        if not self.stream or self.audio_stall_timeout_s <= 0:
+            return None
+        if not hasattr(self.stream, "last_data_ts"):
+            return None
+        now = time.monotonic() if now is None else now
+        if now - self.stream.last_data_ts <= self.audio_stall_timeout_s:
+            return None
+        return "restart" if getattr(self.stream, "bytes_total", 0) > 0 else "no_data"
 
     def run(self):
         self.start_time = time.time()
@@ -3236,6 +3873,8 @@ class HybridAssistant:
             now = time.time()
             self.ensure_console()
             self.check_control_requests()
+            if getattr(self, "pending_barge_utterance", None):
+                self.process_pending_barge()
             # Restore volume if an AI wake-only follow-up timed out.
             if self.followup_until and now > self.followup_until:
                 self.followup_until = 0.0
@@ -3245,7 +3884,27 @@ class HybridAssistant:
             if self.awaiting_cloud_until and now > self.awaiting_cloud_until:
                 if not self.cloud_failure_handled:
                     log("[cloud-route] timeout waiting for cloud reply text")
+                    if self.cfg.get("cloud_timeout_prompt", True):
+                        self.awaiting_cloud_until = 0.0
+                        self.speak_reply("我没听清，请再说一遍。")
                 self.awaiting_cloud_until = 0.0
+
+            if self.volume_restore_pending and now >= self.volume_retry_at:
+                self.volume_retry_at = now + 1.0
+                if self.set_volume_reliable(self.target_volume):
+                    self.volume_restore_pending = False
+                    self.cloud_suppressed = False
+                    self.cloud_asr_muted = False
+                    self.cloud_asr_muted_at = 0.0
+                    log(f"[volume] pending restore ok -> {self.target_volume}")
+                else:
+                    log("[volume] pending restore failed; will retry")
+            if (self.cloud_asr_muted and not self.cloud_suppressed
+                    and now >= self.suppress_until and self.cloud_asr_muted_at
+                    and self.cloud_asr_mute_timeout_s > 0
+                    and now - self.cloud_asr_muted_at >= self.cloud_asr_mute_timeout_s):
+                log(f"[cloud-asr] mute timeout {now - self.cloud_asr_muted_at:.1f}s; restoring volume")
+                self.restore_asr_mute()
 
             if (not self.cloud_suppressed and now >= self.suppress_until
                     and now - self.last_slot_check > 30.0):
@@ -3272,17 +3931,21 @@ class HybridAssistant:
                 if self.stream and not self.stream.is_alive():
                     log("[assistant] audio stream ended unexpectedly; exiting")
                     break
-                self.poll_cloud_logs()
-                self.poll_cloud_asr()
-                self.check_pending_cloud_utterance()
-                self.poll_agent_task()
+                status = self.audio_stall_status()
+                if status == "restart":
+                    log(f"[audio] stream stalled for >{self.audio_stall_timeout_s:.0f}s; restarting")
+                    break
+                if status == "no_data" and not getattr(self, "_no_audio_warned", False):
+                    self._no_audio_warned = True
+                    log("[audio] connected but no PCM data received; "
+                        "speaker microphone may be stuck (reboot speaker if persistent)")
+                self.poll_background()
+                if getattr(self, "pending_barge_utterance", None):
+                    self.process_pending_barge()
                 continue
 
             # Poll cloud logs between frames as well (every ~0.25s while awaiting).
-            self.poll_cloud_logs()
-            self.poll_cloud_asr()
-            self.check_pending_cloud_utterance()
-            self.poll_agent_task()
+            self.poll_background()
 
             if not self.vad.in_speech:
                 self.current_followup = time.time() < self.followup_until
@@ -3328,6 +3991,15 @@ class HybridAssistant:
                     pass
         if _LOG_FILE:
             try:
+                tracker = getattr(self, "latency", None)
+                if tracker is not None and tracker.total > 0:
+                    tracker.emit_summary(log)
+                client = getattr(self, "llm_client", None)
+                if client is not None:
+                    client.close()
+            except Exception:
+                pass
+            try:
                 _LOG_FILE.close()
             except Exception:
                 pass
@@ -3343,6 +4015,8 @@ def build_arg_parser():
     ap.add_argument("--fresh-state", action="store_true", help="ignore saved ai_mode/history")
     ap.add_argument("--test-llm", metavar="TEXT", help="call DeepSeek once with TEXT and exit (no speaker)")
     ap.add_argument("--show-system", action="store_true", help="print rendered system prompt and exit")
+    ap.add_argument("--latency-report", action="store_true",
+                    help="print the latency P50/P95 report from the last run and exit")
     return ap
 
 
@@ -3357,6 +4031,16 @@ def main():
     if args.show_system:
         a = HybridAssistant(args, cfg)
         print(a.render_system_prompt())
+        return
+    if args.latency_report:
+        latency_cfg = cfg.get("latency") or {}
+        path = latency_cfg.get("file") or str(Path(cfg["_config_path"]).resolve().parent.parent
+                                              / "data" / "latency_metrics.json")
+        if not os.path.isabs(path):
+            path = str(Path(cfg["_config_path"]).resolve().parent.parent / path)
+        report = load_latency_report(path)
+        print(json.dumps(report or {"error": "no latency report", "path": path},
+                         ensure_ascii=False, indent=2))
         return
     if args.test_llm:
         a = HybridAssistant(args, cfg)

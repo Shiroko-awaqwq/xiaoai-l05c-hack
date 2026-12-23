@@ -52,6 +52,9 @@ class Listener(threading.Thread):
         self.done = threading.Event()
         self.error = None
         self.srv = None
+        self.bytes_total = 0
+        # 16 kHz * 3 ch * 2 bytes = 96 kB/s; allow generous jitter but never grow forever.
+        self.max_bytes = int(max(1.0, float(seconds)) * 96000 * 1.5) + 65536
 
     def run(self):
         try:
@@ -83,6 +86,10 @@ class Listener(threading.Thread):
                 except OSError:
                     break
                 if not data:
+                    break
+                self.bytes_total += len(data)
+                if self.bytes_total > self.max_bytes:
+                    self.error = f"capture exceeded safety cap {self.max_bytes} bytes"
                     break
                 self.chunks.append(data)
             try:

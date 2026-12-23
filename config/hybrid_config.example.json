@@ -22,7 +22,10 @@
     "temperature": 0.8,
     "max_tokens": 350,
     "stream": true,
-    "stream_chunk_chars": 36
+    "stream_chunk_chars": 36,
+    "stream_first_chunk_chars": 16,
+    "reuse_connection": true,
+    "followup_window_s": 45
   },
   "ha": {
     "url": "http://192.168.1.1:8123",
@@ -33,6 +36,7 @@
     "enabled": true,
     "timeout": 10,
     "cache_ttl_s": 15,
+    "verify_timeout_s": 1.2,
     "max_tool_rounds": 4,
     "allow_domains": [
       "light", "switch", "fan", "climate", "media_player",
@@ -73,6 +77,7 @@
   "tts_chars_per_second": 4.5,
   "tts_extra_seconds": 0.8,
   "cloud_reply_timeout_s": 15.0,
+  "cloud_timeout_prompt": true,
   "cloud_log_poll_s": 0.25,
   "cloud_failure_patterns": [
     "无法回答",
@@ -99,14 +104,24 @@
   "log_file": "logs/hybrid_assistant.log",
   "vad_threshold": 60.0,
   "vad_noise_margin": 18.0,
+  "vad_silence_ms": 480,
+  "vad_min_speech_ms": 240,
   "web": {
     "enabled": true,
+    "auto_route": true,
     "proxy": "",
     "max_results": 5,
     "max_tool_rounds": 3,
     "fetch_max_chars": 5000,
     "timeout": 10
   },
+  "latency": {
+    "enabled": true,
+    "summary_every": 10,
+    "max_samples": 500,
+    "file": "data/latency_metrics.json"
+  },
+  "audio_stall_timeout_s": 15.0,
   "agent": {
     "enabled": true,
     "session_id": "",
@@ -127,5 +142,6 @@
   "cloud_asr_idle_poll_s": 3.0,
   "cloud_asr_primary": false,
   "cloud_asr_primary_timeout_s": 6.0,
+  "cloud_asr_mute_timeout_s": 8.0,
   "cloud_listen_timeout_s": 10.0
 }

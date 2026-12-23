@@ -4,7 +4,7 @@
 >
 > 所有研究均在**自己拥有的设备**上完成，目标是探索本地语音接管 / 本地 AI 语音交互的可行性，摆脱对云端语音链路的依赖。这里公开的是**工具、偏移地址、协议分析与踩坑经验**，不包含任何小米固件、完整 flash 转储或第三方受版权保护的二进制。
 
-**English TL;DR** — Research toolkit for the Xiaomi Xiaoai Speaker Play Enhanced (L05C, BES2300/best2001, NuttX 1.68.2, 16 MiB SPI flash). It documents and scripts: UART flash dump/patch, a persistent login bypass, disabling the `mico_ota` autostart and neutering `upgrade_proxy_send_check_start` (covering the manual voice-confirmed upgrade path too), auto-starting the stock `telnetd` for cable-free root shell over LAN, commenting out `mico_statpoint` to free 3 of the 128 task slots permanently (plus scripts to reclaim slots at runtime if needed), patching the NuttX scheduler and procfs to raise the task-slot limit from 128 to 256, injecting a custom built-in app into the firmware app table, streaming live 3-channel 16 kHz PCM from the stock `wifi_recorder` / `uorb_wifi_recorder` apps to a PC, and a PC-side offline local voice assistant loop (energy VAD + Vosk Chinese ASR + wake word + local TTS + LAN upload/playback through the stock `aivsproxy lplayer` media path or `MSTC_WAVPlay`). Firmware, speech models and third-party payload blobs are **not** redistributed.
+**English TL;DR** — Research toolkit for the Xiaomi Xiaoai Speaker Play Enhanced (L05C, BES2300/best2001, NuttX 1.68.2, 16 MiB SPI flash). It documents and scripts: UART flash dump/patch, a persistent login bypass, disabling the `mico_ota` autostart and neutering `upgrade_proxy_send_check_start` (covering the manual voice-confirmed upgrade path too), auto-starting the stock `telnetd` for cable-free root shell over LAN, commenting out `mico_statpoint` to free 3 of the 128 task slots permanently (plus scripts to reclaim slots at runtime if needed), patching the NuttX scheduler and procfs to raise the task-slot limit from 128 to 256, injecting a custom built-in app into the firmware app table, streaming live 3-channel 16 kHz PCM from the stock `wifi_recorder` / `uorb_wifi_recorder` apps to a PC, and a PC-side offline local voice assistant loop (energy VAD + Vosk Chinese ASR + wake word + local TTS + LAN upload/playback through the stock `aivsproxy lplayer` media path or `MSTC_WAVPlay`). The hybrid assistant keeps Xiaomi cloud for daily Q&A while routing “请”/AI-mode questions to DeepSeek with SSE streaming, web/HA tools, per-request latency tracing (P50/P95), playback barge-in/stop, continuous follow-up context, verified HA state changes and isolated Claude Code task dispatch. Firmware, speech models and third-party payload blobs are **not** redistributed.
 
 ---
 
@@ -33,7 +33,11 @@
 | 纯 WiFi 实时抓取三通道麦克风 PCM | ✅ | `wifi_recorder` + `uorb_wifi_recorder` → TCP → PC，16 kHz / s16le / 3ch |
 | 本地语音助手闭环（VAD / 离线 ASR / TTS / 音箱播放） | ✅ | `scripts/l05c_voice_assistant.py`：Vosk 中文离线模型 + 唤醒词 + SAPI TTS + `aivsproxy lplayer` / `MSTC_WAVPlay` 回放 |
 | 混合助手：保留小米云日常问答 + “请”/AI 模式走 DeepSeek | ✅ | `scripts/l05c_hybrid_assistant.py`：本地流式 ASR 前缀触发、单会话 `volume 0` + `soundBoxCtl 24 &` 本地打断、云端失败兜底、HA 播放文本 TTS、MiGPT 风格人格；支持 DeepSeek 流式分句朗读、`web_search`/`fetch_url` 联网工具，以及说“把任务派发给 agent”把语音任务注入本机 Claude Desktop Code 会话并读回结果 |
-| 语音控制 Home Assistant 智能家居 | ✅ | 混合助手新增 `ha_list_entities` / `ha_call_service` 工具：说“查询一下空调现在多少度”“关闭空调”“把电视音量调到 20”，DeepSeek 先搜索实体再调用 HA REST API；默认只允许灯/开关/风扇/空调/电视/场景等安全域，锁/警报/脚本等默认拒绝。简单空调查询/开关/调温/切模式支持本地快路径，配置“空调”别名后直接调用 HA，不经过模型 |
+| 低延迟与可观测性 | ✅ | v0.2.0：`scripts/l05c_latency.py` 为每条请求生成 `request_id`，用 `time.monotonic()` 记录 VAD/ASR/意图/LLM 首字/TTS 首音/播放等阶段，输出单行 `[latency]` JSON、每 10 条 P50/P95 `[latency-summary]`，报告写入 `data/latency_metrics.json`，`--latency-report` 离线查看；VAD 尾静音 650→480ms；流式首块 16 字提前切分；LLM 长连接复用与失败重试；`scripts/l05c_llm_client.py` 取消时丢弃脏连接 |
+| 连续对话、语音打断与停止 | ✅ | 播放中持续轮询云 ASR，新唤醒立即停止播放/清空队列/取消生成并排队处理新指令；支持“小爱同学，停一下/别说了/安静/stop”；回答后 45 秒内“那它呢/为什么/再详细”等追问自动继续 DeepSeek，保留上下文 |
+| 语音控制 Home Assistant 智能家居 | ✅ | 混合助手新增 `ha_list_entities` / `ha_call_service` 工具：说“查询一下空调现在多少度”“关闭空调”“把电视音量调到 20”，DeepSeek 先搜索实体再调用 HA REST API；默认只允许灯/开关/风扇/空调/电视/场景等安全域，锁/警报/脚本等默认拒绝。简单空调查询/开关/调温/切模式支持本地快路径，配置“空调”别名后直接调用 HA，不经过模型；v0.2.0 起服务调用后按 `verify_timeout_s` 校验状态，确认后才说“已执行” |
+| 联网/知识问题按需路由 | ✅ | 实时、新闻、天气、价格、网址等问题才附带 `web_search`/`fetch_url` 工具，纯知识/闲聊问题不附带（HA 工具仍可用），减少多余工具轮次 |
+| 测试与发布工程化 | ✅ | `tests/` 44 个 unittest（状态机、延迟、LLM 客户端、语音流水线、HA/Claude、并发/soak），`compileall` 静态检查；公开 Release 提供不含凭据的源码 ZIP |
 | 本地大语言模型 | 🚧 | 不内置模型；助手支持 `--llm-url` 接入任意 OpenAI 兼容本地服务（Ollama / LM Studio / llama.cpp）；混合助手默认接入 DeepSeek 兼容接口 |
 
 > 备注：补丁 2 关闭了 `mico_ota` 的 rcS 自启动，但 `mico_aivs` 在语音确认升级提示（`upgrade_now.opus`）后还有一条手动升级调用路径。补丁 4 把两条路径共同调用的 `upgrade_proxy_send_check_start`（VA `0x2C16B1A8`）入口改为直接返回 0，已将该残余路径一并封堵。详见 [docs/patches.md](docs/patches.md#4-持久释放任务槽并封堵手动-ota-残余路径)。
@@ -58,9 +62,14 @@ xiaoai-l05c-hack/
 │   ├── task-slots-and-builtin-apps.md # 任务槽扩到 256、procfs 修复与内置 app 注入
 │   ├── audio-capture.md               # 内置录音程序、PCM 格式與抓取流程
 │   ├── local-voice-assistant.md       # 本地语音助手：VAD/Vosk ASR/TTS/回放与调试
-│   ├── hybrid-assistant.md            # 混合助手：小米云日常 + 请/AI模式 DeepSeek + 流式/联网/派发 Claude
+│   ├── hybrid-assistant.md            # 混合助手：小米云日常 + DeepSeek + 流式/联网/延迟/打断/HA/派发 Claude
 │   ├── troubleshooting.md             # 常见故障排查与救砖
 │   └── references.md                  # 上游项目与致谢
+├── tests/                             # 44 个 unittest 自动化测试（不依赖音箱/网络凭据）
+├── CHANGELOG.md                       # 版本变更记录（v0.2.0）
+├── DEVELOPMENT_STATUS.md              # 开发状态、已实现/待真机复测清单
+├── DEVICE-TEST-MATRIX.md              # 自动化/模拟/真机验证矩阵
+├── PROJECT_UPGRADE_REPORT.md          # v0.2.0 升级报告与验收清单
 └── scripts/
     ├── README.md
     ├── xiaoai_dump.py                 # 只读 dump 16 MiB flash
@@ -78,7 +87,9 @@ xiaoai-l05c-hack/
     ├── l05c_capture.py                # 一键抓取三通道 PCM 并导出 WAV
     ├── l05c_stream_listener.py        # 独立 TCP 监听器（调试用）
     ├── l05c_voice_assistant.py        # 本地语音助手：VAD + Vosk ASR + SAPI TTS + 回放
-    └── l05c_hybrid_assistant.py       # 混合助手：保留小米云 + 请/AI模式 DeepSeek + 流式/联网/派发 Claude
+    ├── l05c_latency.py                # 延迟阶段追踪、P50/P95 汇总与报告读写
+    ├── l05c_llm_client.py             # OpenAI 兼容长连接 + SSE + 代理客户端
+    └── l05c_hybrid_assistant.py       # 混合助手：小米云 + DeepSeek + 流式/联网/HA/派发 Claude
 ```
 
 > `tools/bestool-py/` 和 `models/` 不随本仓库分发。`programmer2001.bin` 请从上游 bestool-py 获取；Vosk 模型请按 [docs/local-voice-assistant.md](docs/local-voice-assistant.md) 自行下载解压到 `models/`。
@@ -202,6 +213,34 @@ uv run --no-project --with vosk python scripts/l05c_voice_assistant.py \
 
 支持时间/日期/音量/复述/自我介绍等离线命令，也支持 `--llm-url` 接入本机 OpenAI 兼容大模型服务。完整说明、播放链路逆向细节与调试参数见 [docs/local-voice-assistant.md](docs/local-voice-assistant.md)。
 
+### 6. 混合助手（保留小米云 + DeepSeek + 智能家居 + 延迟监控）
+
+在已打补丁 3/4 的音箱上，常开 PC 运行 `scripts/l05c_hybrid_assistant.py`：日常问题继续交给原厂小米云；“请……”、AI 模式、常见智能家居指令和身份问题走本地/DeepSeek；说“把任务派发给 agent”可把任务交给本机 Claude Code 会话并读回结果。
+
+```bash
+cp config/hybrid_config.example.json config/hybrid_config.json
+# 编辑 config/hybrid_config.json：speaker_ip / pc_ip / vosk_model / DeepSeek Key / HA Token 等（不要提交）
+uv run --no-project --with vosk python scripts/l05c_hybrid_assistant.py \
+  --config config/hybrid_config.json
+```
+
+常用语音示例：
+
+- “小爱同学，请帮我介绍一下你自己” / “小爱同学，进入AI模式”
+- “小爱同学，查询一下空调现在多少度” / “小爱同学，关闭空调”
+- 助手朗读时说“小爱同学，停一下”停止播放；回答后 45 秒内说“那它呢 / 为什么 / 再详细一点”继续追问
+- “小爱同学，请把任务派发给 agent，帮我查一下明天上海的天气”
+
+延迟监控与测试：
+
+```bash
+python scripts/l05c_hybrid_assistant.py --config config/hybrid_config.json --latency-report
+python -m compileall -q scripts tests
+python -m unittest discover -s tests -q
+```
+
+完整配置、延迟阶段说明、打断/连续对话/HA 校验/派发隔离与故障排查见 [docs/hybrid-assistant.md](docs/hybrid-assistant.md)；版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+
 ---
 
 ## 核心发现与踩坑速览
@@ -232,6 +271,9 @@ uv run --no-project --with vosk python scripts/l05c_voice_assistant.py \
 - [docs/task-slots-and-builtin-apps.md](docs/task-slots-and-builtin-apps.md)：任务槽 128→256 的 NuttX 调度器/procfs 补丁、离线页生成与自定义内置 app 注入。
 - [docs/audio-capture.md](docs/audio-capture.md)：uORB 音频链路、内置 app 行为、PCM 参数、脚本用法。
 - [docs/local-voice-assistant.md](docs/local-voice-assistant.md)：本地语音助手（VAD / Vosk 离线 ASR / SAPI TTS / 上传与回放）、唤醒词、LLM 接入与调试。
+- [docs/hybrid-assistant.md](docs/hybrid-assistant.md)：混合助手的行为、架构、延迟监控、打断/连续对话/HA 校验、配置字段与排错。
+- [PROJECT_UPGRADE_REPORT.md](PROJECT_UPGRADE_REPORT.md)：v0.2.0 升级报告（原状态、修改、性能对照、测试结果、Release 信息、真机验收清单）。
+- [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) / [DEVICE-TEST-MATRIX.md](DEVICE-TEST-MATRIX.md) / [CHANGELOG.md](CHANGELOG.md)：开发状态、验证矩阵与版本记录。
 - [docs/troubleshooting.md](docs/troubleshooting.md)：常见报错与处理办法、救砖流程。
 - [docs/references.md](docs/references.md)：上游项目、协议来源与致谢。
 - [scripts/README.md](scripts/README.md)：每个脚本的参数与示例。

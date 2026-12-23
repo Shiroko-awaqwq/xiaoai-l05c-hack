@@ -139,7 +139,7 @@ python scripts/l05c_telnet.py 192.168.1.50 -i
 ```
 
 - 连接设备 23 端口，自动去除 telnet IAC 与 `ap>` 提示符噪声。
-- `--reclaim-slots`：打印 `used/free`（总槽 128）；空闲 < 5 时按任务名停止 `mico_statpoint` / `sp_nxreq` / `statpoint` 释放 3 个槽位（打过补丁 4 后它们默认不存在，此逻辑作为未打补丁设备或兜底保留）。
+- `--reclaim-slots`：打印 `used/free`（已打任务槽补丁时为 256 总槽；未打补丁固件实际为 128）；空闲 < 5 时按任务名停止 `mico_statpoint` / `sp_nxreq` / `statpoint` 释放 3 个槽位（打过补丁 4 后它们默认不存在，此逻辑作为未打补丁设备或兜底保留）。
 - 可一次传入多条命令，或 `-i` 进入交互模式。
 
 ### `l05c_capture.py` — 一键抓取实时 PCM
@@ -203,15 +203,46 @@ uv run --no-project --with vosk python scripts/l05c_hybrid_assistant.py \
 ```
 
 - 日常“小爱同学，现在几点”完全不拦截，继续走原厂小米云；唤醒后以“请”开头、常见智能家居查询/控制句（如“查询一下空调现在多少度”“关闭空调”“打开客厅灯”“把电视音量调到 20”）、问身份/主人（如“我叫什么名字/你是谁”）、说“进入AI模式/退出AI模式”，以及云端返回“不会回答/网络问题/没有发现可以操作的设备/暂不支持该功能”等失败话术时才走本地或 DeepSeek 处理。云端 ASR 把“空调”误听成“酷狗/空掉/空条”等常见同音词时会自动纠正（`[asr-fix]`），再进入本地空调快路径；VAD 灵敏度和 `cloud_failure_patterns` 均可配置。配置 `cloud_asr_primary: true` 后可优先采用小米云端最终 ASR 文本识别命令，本地 Vosk 只作超时兜底。
-- DeepSeek 走 SSE 流式返回（`llm.stream`），按句号/问号等分句后依次交给 HA 播放文本，边生成边读；`web.enabled` 打开后模型可自动调用 `web_search`（Bing HTML 直连，失败时网站/代理兜底）和 `fetch_url` 抓取正文回答实时问题。
+- DeepSeek 走 SSE 流式返回（`llm.stream`），按句号/问号等分句后依次交给 HA 播放文本，边生成边读；首块可用 `llm.stream_first_chunk_chars` 提前切分；HTTP 客户端默认长连接复用（`llm.reuse_connection`），请求失败自动重试一次，取消/异常时丢弃脏连接。`web.enabled` 打开后，实时/新闻/天气/价格/URL 等问题会按 `web.auto_route` 附带 `web_search`（Bing HTML 直连，失败时网站/代理兜底）和 `fetch_url` 工具，知识类问题不附带联网工具以减少绕路。
+- 延迟监控：每条请求生成 `request_id`，用 `time.monotonic()` 记录 `audio_received/vad_started/vad_finished/asr_started/asr_finished/intent_finished/llm_started/first_token_received/first_sentence_ready/tts_started/first_audio_ready/playback_started/playback_finished`；日志输出 `[asr] rid=...`、`[latency] {...}`，每 10 条输出 `[latency-summary]`（P50/P95）并写入 `data/latency_metrics.json`；`--latency-report` 离线查看。VAD 尾静音默认 480ms（`vad_silence_ms`），最短语音 240ms（`vad_min_speech_ms`）。
+- 语音打断/停止：播放期间持续轮询云 ASR，检测到新的云唤醒立即本地打断、清空待播分句并取消流式生成，新指令进入 `pending_barge_utterance` 后续处理；说“停一下/别说了/安静/stop”等会停止播放并静默恢复音量。DeepSeek/agent 回答后默认 45 秒（`llm.followup_window_s`）内，带“那/它/为什么/继续”等追问线索的短句会继续走 DeepSeek。
+- HA 服务调用后会校验状态变化（`ha_control.verify_timeout_s`，默认 1.2 秒），确认后才回复“已执行”，未确认则回复“已提交…但暂未确认设备状态变化”。
+- 派发任务使用唯一 `task_id` 标记隔离当前任务的转录记录，已有待处理任务时拒绝重复派发，超时清理 pending 并忽略迟到记录。
 - Home Assistant 智能家居控制：`ha_control`（默认在配置了 `ha.url`/`ha.token` 时启用）让模型调用 `ha_list_entities` 搜索实体状态，再调用 `ha_call_service` 控制允许的设备，如“小爱同学，请把 Shiroko的空调温度调到 26 度”“把电视音量调到 20”或 AI 模式下问“空调现在多少度”。默认只允许 `light/switch/fan/climate/media_player/scene/input_boolean/humidifier`，`lock/alarm_control_panel/camera/script/shell_command` 等危险域默认拒绝；可用 `entity_aliases` 配中文别名、`allowed_entities` 限制白名单。若 `entity_aliases` 把“空调”映射到本地 `climate.*`，简单空调查询/开关/调温/模式切换会走本地快路径直接调用 HA，完全不经过 DeepSeek（`[ha-direct]` 日志）；复杂句和其他设备仍由模型处理。
 - 说“小爱同学，请把任务派发给 agent，帮我查一下……”（或“让 agent 帮我……”“把任务转交给 Claude……”）时，脚本通过本机 Claude Code 会话的命名管道把任务消息注入当前 Claude Desktop Code 会话，轮询 JSONL 转录拿到最终回复后分句朗读。Vosk 把 `agent` 识别成“的已经/的一针/俐珍”等也做了兼容。
 - 派发桥依赖 Node.js 连接 Windows 命名管道；目标会话需是 `interactive`/`claude-desktop-3p` 且处于 bypass 权限类（否则 Claude Code 会把跨会话消息挂起等待批准）。配置 `agent.session_id` 可固定目标会话，留空则按 `agent.cwd` 或最新活跃 Desktop 会话选择。
 - 打断只用**单个 telnet 会话**：`aivsproxy volume 0` + `aivsproxy soundBoxCtl 24 &`（尾部 `&` 让 NSH 约 60 ms 返回，后台“退出小爱”查询约 8 秒，不阻塞采集）。回复通过 Home Assistant 的 `notify.send_message` 调小米音箱“播放文本”TTS。
 - 启动时只回收 `mico_memory_monitor` / `mico_ir_agent` 两个小任务组各 2 槽，并每 30 秒复查一次；**切勿 kill `mico_aivs` 组内线程或 `mible*` 等共享服务**，否则可能导致语音服务退出或任务槽耗尽。
 - 人格仿 MiGPT `bot/master/room/systemTemplate`，基于 Miyu legacy 设定改写；对话历史写 `data/hybrid_state.json`（gitignore）；原始麦克风先做 80 Hz 高通 + 3.43 kHz 陷波 + 6 倍 Vosk 增益（`audio_preprocess` 可调）；默认 VAD 阈值 60（随空闲底噪自适应；日志打印识别段 rms 平均值/峰值，真人声音较小时可再微调）；另在说话/唤醒监听中每 0.5 秒、空闲每 3 秒轮询音箱 `/tmp/aivs/instruction.log` 的云 ASR 最终文本兜底，避免原始麦克风 Vosk 漏掉较小声的真人命令；云对话 10 秒无新识别/无回答时发本地 `soundBoxCtl 24` 退出卡住的听取状态。
-- 调试：`--test-llm "你好"`、`--show-system`、`--fresh-state`、`--volume 0 --no-speak` 静音测试、`--run-seconds N`。
+- 调试：`--test-llm "你好"`、`--show-system`、`--fresh-state`、`--volume 0 --no-speak` 静音测试、`--run-seconds N`、`--latency-report`。
 - 详细架构、配置字段、Windows 常驻自启与排错见 [../docs/hybrid-assistant.md](../docs/hybrid-assistant.md)。
+
+### `l05c_latency.py` — 语音延迟追踪与 P50/P95 汇总
+
+```bash
+python scripts/l05c_hybrid_assistant.py --config config/hybrid_config.json --latency-report
+```
+
+提供 `RequestTrace`（阶段打点、`finish()` 计算 `vad_latency_ms` / `asr_latency_ms` / `intent_latency_ms` /
+`llm_first_token_ms` / `tts_first_audio_ms` / `first_playback_latency_ms` / `total_reply_ms`）、
+`LatencyTracker`（限制最大样本数、按条数输出摘要、原子写 JSON 报告）与 `percentile` / `summarize` 工具函数。
+也可在代码中作为独立模块导入，不依赖音箱。
+
+### `l05c_llm_client.py` — OpenAI 兼容 HTTP 长连接 + SSE 客户端
+
+```python
+from l05c_llm_client import LLMClient, iter_sse_json
+```
+
+用标准库 `http.client` 实现 keep-alive 连接复用、HTTPS CONNECT 代理与 localhost 直连、连接失败重试一次、
+流式 SSE（跳过注释/坏行，`[DONE]` 结束）以及取消时丢弃脏连接（`release_stream(resp, reusable=False)`）。
+不依赖第三方包。
+
+### 测试与发布文档
+
+- `tests/`：44 个 unittest 用例（状态机、延迟、LLM 客户端、语音流水线、HA/Claude、并发/soak），不需要真实设备或网络凭据。
+- 仓库根目录：[CHANGELOG.md](../CHANGELOG.md)、[DEVELOPMENT_STATUS.md](../DEVELOPMENT_STATUS.md)、
+  [DEVICE-TEST-MATRIX.md](../DEVICE-TEST-MATRIX.md)、[PROJECT_UPGRADE_REPORT.md](../PROJECT_UPGRADE_REPORT.md)。
 
 ## 典型顺序
 
