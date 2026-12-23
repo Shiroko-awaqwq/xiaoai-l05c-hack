@@ -80,6 +80,29 @@ python scripts/xiaoai_patch_hardening.py COM5 --reboot-first
 
 两个块分别写入并双基址读回校验，完成后自动发 SYS FLASH_BOOT 启动固件。生成的参考镜像 SHA-256：`6d5af7ebfa1f412c4d7c52bf415a7f748a437c9a335b5c986657202d917790e9`。
 
+### `xiaoai_patch_task256.py` — 离线生成 256 任务槽 + procfs 补丁
+
+```bash
+python scripts/xiaoai_patch_task256.py \
+  --input backup/flash_16mb_final_dump.bin \
+  --output backup/flash_16mb_task256.bin \
+  --pages backup/task256_pages.bin
+```
+
+不连接设备，逐字节核对原始字节后把 NuttX 任务表从 128 项扩到 256 项（`g_pidhash` 搬到 `0x347FF400`，堆末尾缩 4 KiB），同时修复 `procfs` 根目录固定 128 项 PID 数组与调试断言。`--pages` 输出重复的 `[u32 app_off][4096 字节页]` 记录（`app_off = flash_offset - 0x80000`），可用于按 4 KiB 扇区擦写。详见 [../docs/task-slots-and-builtin-apps.md](../docs/task-slots-and-builtin-apps.md)。
+
+### `xiaoai_inject_builtin_app.py` — 离线注入自定义内置 app
+
+```bash
+python scripts/xiaoai_inject_builtin_app.py \
+  --input backup/flash_16mb_task256.bin \
+  --app-bin l05ctool.bin \
+  --name l05ctool \
+  --output backup/flash_16mb_task256_l05ctool.bin
+```
+
+将链接在 `0x2C868100` 的 ARM Thumb 程序写入 flash `0x868100`、名称写到 `0x868000`，并填入内置 app 表（flash `0x5540E8`，16 字节/项）中默认索引 93 的空项。示例源码与 zig 编译命令见 `builtin_app_example/` 和 [../docs/task-slots-and-builtin-apps.md](../docs/task-slots-and-builtin-apps.md)。
+
 ### `xiaoai_console.py` — 开机日志监听
 
 ```bash
@@ -179,13 +202,13 @@ uv run --no-project --with vosk python scripts/l05c_hybrid_assistant.py \
   --config config/hybrid_config.json
 ```
 
-- 日常“小爱同学，现在几点”完全不拦截，继续走原厂小米云；只有唤醒后以“请”开头、说“进入AI模式/退出AI模式”，以及云端返回“不会回答/网络问题”等失败话术时才调用 DeepSeek。
+- 日常“小爱同学，现在几点”完全不拦截，继续走原厂小米云；只有唤醒后以“请”开头、问身份/主人（如“我叫什么名字/你是谁”）、说“进入AI模式/退出AI模式”，以及云端返回“不会回答/网络问题”等失败话术时才调用 DeepSeek。
 - DeepSeek 走 SSE 流式返回（`llm.stream`），按句号/问号等分句后依次交给 HA 播放文本，边生成边读；`web.enabled` 打开后模型可自动调用 `web_search`（Bing HTML 直连，失败时网站/代理兜底）和 `fetch_url` 抓取正文回答实时问题。
 - 说“小爱同学，请把任务派发给 agent，帮我查一下……”（或“让 agent 帮我……”“把任务转交给 Claude……”）时，脚本通过本机 Claude Code 会话的命名管道把任务消息注入当前 Claude Desktop Code 会话，轮询 JSONL 转录拿到最终回复后分句朗读。Vosk 把 `agent` 识别成“的已经/的一针/俐珍”等也做了兼容。
 - 派发桥依赖 Node.js 连接 Windows 命名管道；目标会话需是 `interactive`/`claude-desktop-3p` 且处于 bypass 权限类（否则 Claude Code 会把跨会话消息挂起等待批准）。配置 `agent.session_id` 可固定目标会话，留空则按 `agent.cwd` 或最新活跃 Desktop 会话选择。
 - 打断只用**单个 telnet 会话**：`aivsproxy volume 0` + `aivsproxy soundBoxCtl 24 &`（尾部 `&` 让 NSH 约 60 ms 返回，后台“退出小爱”查询约 8 秒，不阻塞采集）。回复通过 Home Assistant 的 `notify.send_message` 调小米音箱“播放文本”TTS。
 - 启动时只回收 `mico_memory_monitor` / `mico_ir_agent` 两个小任务组各 2 槽，并每 30 秒复查一次；**切勿 kill `mico_aivs` 组内线程或 `mible*` 等共享服务**，否则可能导致语音服务退出或任务槽耗尽。
-- 人格仿 MiGPT `bot/master/room/systemTemplate`，基于 Miyu legacy 设定改写；对话历史写 `data/hybrid_state.json`（gitignore）；默认 VAD 阈值 120（空闲底噪实测较低，旧默认 45 易误触发）。
+- 人格仿 MiGPT `bot/master/room/systemTemplate`，基于 Miyu legacy 设定改写；对话历史写 `data/hybrid_state.json`（gitignore）；原始麦克风先做 80 Hz 高通 + 3.43 kHz 陷波 + 6 倍 Vosk 增益（`audio_preprocess` 可调）；默认 VAD 阈值 60（随空闲底噪自适应；日志打印识别段 rms 平均值/峰值，真人声音较小时可再微调）；另在说话/唤醒监听中每 0.5 秒、空闲每 3 秒轮询音箱 `/tmp/aivs/instruction.log` 的云 ASR 最终文本兜底，避免原始麦克风 Vosk 漏掉较小声的真人命令；云对话 10 秒无新识别/无回答时发本地 `soundBoxCtl 24` 退出卡住的听取状态。
 - 调试：`--test-llm "你好"`、`--show-system`、`--fresh-state`、`--volume 0 --no-speak` 静音测试、`--run-seconds N`。
 - 详细架构、配置字段、Windows 常驻自启与排错见 [../docs/hybrid-assistant.md](../docs/hybrid-assistant.md)。
 

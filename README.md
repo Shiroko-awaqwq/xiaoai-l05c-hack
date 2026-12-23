@@ -4,7 +4,7 @@
 >
 > 所有研究均在**自己拥有的设备**上完成，目标是探索本地语音接管 / 本地 AI 语音交互的可行性，摆脱对云端语音链路的依赖。这里公开的是**工具、偏移地址、协议分析与踩坑经验**，不包含任何小米固件、完整 flash 转储或第三方受版权保护的二进制。
 
-**English TL;DR** — Research toolkit for the Xiaomi Xiaoai Speaker Play Enhanced (L05C, BES2300/best2001, NuttX 1.68.2, 16 MiB SPI flash). It documents and scripts: UART flash dump/patch, a persistent login bypass, disabling the `mico_ota` autostart and neutering `upgrade_proxy_send_check_start` (covering the manual voice-confirmed upgrade path too), auto-starting the stock `telnetd` for cable-free root shell over LAN, commenting out `mico_statpoint` to free 3 of the 128 task slots permanently (plus scripts to reclaim slots at runtime if needed), streaming live 3-channel 16 kHz PCM from the stock `wifi_recorder` / `uorb_wifi_recorder` apps to a PC, and a PC-side offline local voice assistant loop (energy VAD + Vosk Chinese ASR + wake word + local TTS + LAN upload/playback through the stock `aivsproxy lplayer` media path or `MSTC_WAVPlay`). Firmware, speech models and third-party payload blobs are **not** redistributed.
+**English TL;DR** — Research toolkit for the Xiaomi Xiaoai Speaker Play Enhanced (L05C, BES2300/best2001, NuttX 1.68.2, 16 MiB SPI flash). It documents and scripts: UART flash dump/patch, a persistent login bypass, disabling the `mico_ota` autostart and neutering `upgrade_proxy_send_check_start` (covering the manual voice-confirmed upgrade path too), auto-starting the stock `telnetd` for cable-free root shell over LAN, commenting out `mico_statpoint` to free 3 of the 128 task slots permanently (plus scripts to reclaim slots at runtime if needed), patching the NuttX scheduler and procfs to raise the task-slot limit from 128 to 256, injecting a custom built-in app into the firmware app table, streaming live 3-channel 16 kHz PCM from the stock `wifi_recorder` / `uorb_wifi_recorder` apps to a PC, and a PC-side offline local voice assistant loop (energy VAD + Vosk Chinese ASR + wake word + local TTS + LAN upload/playback through the stock `aivsproxy lplayer` media path or `MSTC_WAVPlay`). Firmware, speech models and third-party payload blobs are **not** redistributed.
 
 ---
 
@@ -28,6 +28,8 @@
 | 封堵 OTA 残余手动路径 | ✅ | 把 `upgrade_proxy_send_check_start` 入口改为直接 `return 0`，覆盖 `mico_aivs` 语音确认路径 |
 | 开机自动启动 `telnetd`，无串口 root Shell | ✅ | 用同样长度 15 字节替换 rcS 中 `mico_ota` 行 |
 | 永久释放任务槽，解决 telnet 下内置程序无法运行 | ✅ | 注释 rcS 的 `mico_statpoint &` 自启永久省 3 槽；运行时脚本仍可按需回收槽位兜底 |
+| 任务槽扩容到 256（含 procfs 修复） | ✅ | 重排 `g_pidhash` 到 `0x347FF400` 并把堆末尾缩小 4 KiB，所有掩码/遍历/初始化改 256 项；修复 procfs `/proc` 根目录固定 128 项 PID 缓存和 assert，224 任务/8 并发 telnet 会话实测正常 |
+| 向固件内置 app 表注入自定义程序 | ✅ | 在空表项注入 `l05ctool`，名称在 flash `0x868000`、代码在 `0x868100`，`help`/NSH 可执行；[scripts/xiaoai_inject_builtin_app.py](scripts/xiaoai_inject_builtin_app.py) |
 | 纯 WiFi 实时抓取三通道麦克风 PCM | ✅ | `wifi_recorder` + `uorb_wifi_recorder` → TCP → PC，16 kHz / s16le / 3ch |
 | 本地语音助手闭环（VAD / 离线 ASR / TTS / 音箱播放） | ✅ | `scripts/l05c_voice_assistant.py`：Vosk 中文离线模型 + 唤醒词 + SAPI TTS + `aivsproxy lplayer` / `MSTC_WAVPlay` 回放 |
 | 混合助手：保留小米云日常问答 + “请”/AI 模式走 DeepSeek | ✅ | `scripts/l05c_hybrid_assistant.py`：本地流式 ASR 前缀触发、单会话 `volume 0` + `soundBoxCtl 24 &` 本地打断、云端失败兜底、HA 播放文本 TTS、MiGPT 风格人格；支持 DeepSeek 流式分句朗读、`web_search`/`fetch_url` 联网工具，以及说“把任务派发给 agent”把语音任务注入本机 Claude Desktop Code 会话并读回结果 |
@@ -52,6 +54,7 @@ xiaoai-l05c-hack/
 │   ├── flash-protocol.md              # BES UART 协议、地址映射、读写/启动坑
 │   ├── patches.md                     # 登录绕过 / 禁 OTA / telnetd / 任务槽与 OTA 彻底封堵四个持久补丁
 │   ├── no-serial-telnet-and-task-slots.md  # 无串口控制与 128 任务槽根因分析
+│   ├── task-slots-and-builtin-apps.md # 任务槽扩到 256、procfs 修复与内置 app 注入
 │   ├── audio-capture.md               # 内置录音程序、PCM 格式與抓取流程
 │   ├── local-voice-assistant.md       # 本地语音助手：VAD/Vosk ASR/TTS/回放与调试
 │   ├── hybrid-assistant.md            # 混合助手：小米云日常 + 请/AI模式 DeepSeek + 流式/联网/派发 Claude
@@ -64,6 +67,9 @@ xiaoai-l05c-hack/
     ├── xiaoai_patch_ota_disable.py    # 补丁 2：禁用 mico_ota 自启动
     ├── xiaoai_patch_telnetd.py        # 补丁 3：开机自动 telnetd
     ├── xiaoai_patch_hardening.py      # 补丁 4：永久禁用 mico_statpoint + 封堵 OTA 手动路径
+    ├── xiaoai_patch_task256.py        # 离线生成 256 任务槽 + procfs 补丁镜像/4 KiB 页记录
+    ├── xiaoai_inject_builtin_app.py   # 离线向内置 app 表注入自定义程序
+    ├── builtin_app_example/           # 示例内置 app（l05ctool）源码与链接脚本
     ├── xiaoai_console.py              # 监听开机日志 / 检测 ap> 提示符
     ├── xiaoai_cmd.py                  # 串口执行 NSH 命令
     ├── xiaoai_try.py                  # 串口执行命令并支持定时按键（Ctrl-C 等）
@@ -222,6 +228,7 @@ uv run --no-project --with vosk python scripts/l05c_voice_assistant.py \
 - [docs/flash-protocol.md](docs/flash-protocol.md)：BES UART 协议细节、地址映射、读取/擦除/写入/校验、启动与救砖。
 - [docs/patches.md](docs/patches.md)：四个持久补丁（登录绕过、禁 `mico_ota`、telnetd、永久释放任务槽并封堵 OTA 手动路径）的逆向依据、原始字节、rcS 全文、参考哈希与 OTA 机制。
 - [docs/no-serial-telnet-and-task-slots.md](docs/no-serial-telnet-and-task-slots.md)：无串口控制、128 任务槽的完整排查过程（含用 `mb` 读运行中 RAM 反汇编的方法）。
+- [docs/task-slots-and-builtin-apps.md](docs/task-slots-and-builtin-apps.md)：任务槽 128→256 的 NuttX 调度器/procfs 补丁、离线页生成与自定义内置 app 注入。
 - [docs/audio-capture.md](docs/audio-capture.md)：uORB 音频链路、内置 app 行为、PCM 参数、脚本用法。
 - [docs/local-voice-assistant.md](docs/local-voice-assistant.md)：本地语音助手（VAD / Vosk 离线 ASR / SAPI TTS / 上传与回放）、唤醒词、LLM 接入与调试。
 - [docs/troubleshooting.md](docs/troubleshooting.md)：常见报错与处理办法、救砖流程。
@@ -251,7 +258,7 @@ uv run --no-project --with vosk python scripts/l05c_voice_assistant.py \
 - 更准的本地 ASR / 唤醒词方案，以及本地 LLM（Ollama / llama.cpp）与更自然的对话编排；
 - 在局域网侧屏蔽小爱云端语音抢占（同时保留本地麦克风流）的安全方法；
 - 更安全的远程控制方式（例如在 telnetd 前加认证、或用自定义内置进程替代无鉴权 telnetd）；
-- 更优雅的任务槽管理（例如定制 rcS 精简常驻服务、或开发能在 128 槽限制下工作的轻量代理）。
+- 更优雅的任务槽管理（例如在 256 槽扩容的基础上继续精简常驻服务、优化 allocator 重试和 CPU 统计循环）。
 
 请勿提交包含个人设备凭据（序列号、DID、KEY、MAC、WiFi 密码、公网域名/IP）的日志或转储。
 

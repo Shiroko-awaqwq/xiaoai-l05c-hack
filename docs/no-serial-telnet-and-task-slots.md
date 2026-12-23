@@ -1,5 +1,7 @@
 # 无串口控制与 128 任务槽问题（`command not found` / `pthread_create failed: 16`）
 
+> 后续进展：2026-12-23 已通过补丁把任务表上限从 128 扩到 256，并修复了同时出现的 procfs `/proc` 128 项 PID 缓存断言崩溃；详见 [task-slots-and-builtin-apps.md](task-slots-and-builtin-apps.md)。本文保留当时在 128 槽限制下的排查与运行时回收方案作为背景。
+
 ## 1. 目标与安全警告
 
 用户希望日常使用完全摆脱串口线（不可能一直焊着 CH340）。补丁 3 让设备开机自动启动 `telnetd`，重启后约 12 秒即可通过局域网访问 NuttShell `ap>` root Shell。

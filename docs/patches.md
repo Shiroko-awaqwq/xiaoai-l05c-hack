@@ -13,6 +13,8 @@
 ```
 
 > 如果设备已在上一个补丁状态且对应块已经写入，脚本是幂等的（检测到已打补丁会提示并退出，不重复擦写）。
+>
+> 后续还有两个不在上述 32 KiB UART 流程中的离线补丁：把任务槽上限扩到 256（含 procfs 修复）和向内置 app 表注入自定义程序，见 [task-slots-and-builtin-apps.md](task-slots-and-builtin-apps.md)。
 
 ## 1. 持久绕过 NSH 登录检查
 
